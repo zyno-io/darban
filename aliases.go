@@ -14,8 +14,6 @@ import (
 // method and path template.
 type aliasCounterKey struct {
 	service, method, path string
-	// legacy marks a legacy prefix's template: the route's, under it.
-	legacy bool
 }
 
 // aliasCounters counts the requests each alias routed. A bindings reload or
@@ -33,7 +31,7 @@ func (c *aliasCounters) counter(key aliasCounterKey) *atomic.Uint64 {
 }
 
 func (c *aliasCounters) add(alias *routeAlias) {
-	c.counter(aliasCounterKey{service: alias.owner, method: alias.key.method, path: alias.key.path}).Add(1)
+	c.counter(aliasCounterKey{alias.owner, alias.key.method, alias.key.path}).Add(1)
 }
 
 // aliasMetric is one alias's hit count in /metrics.
@@ -42,8 +40,6 @@ type aliasMetric struct {
 	Method  string `json:"method"`
 	Path    string `json:"path"`
 	Hits    uint64 `json:"hits"`
-	// Legacy marks a route reached under a legacy prefix.
-	Legacy bool `json:"legacy,omitempty"`
 }
 
 // metrics is the /metrics document.
@@ -62,18 +58,10 @@ func (c *aliasCounters) list(active *snapshot) []aliasMetric {
 	}
 	for _, route := range active.routes {
 		if alias := route.alias; alias != nil {
-			key := aliasCounterKey{service: alias.owner, method: alias.key.method, path: alias.key.path}
-			out = append(out, aliasMetric{key.service, key.method, key.path, c.counter(key).Load(), false})
+			key := aliasCounterKey{alias.owner, alias.key.method, alias.key.path}
+			out = append(out, aliasMetric{key.service, key.method, key.path, c.counter(key).Load()})
 		}
 	}
-	// Legacy prefix routes appear once they are used, while the prefix is.
-	c.counts.Range(func(value, count any) bool {
-		key := value.(aliasCounterKey)
-		if key.legacy && active.legacyPrefixes[routePrefix(key.path)] == key.service {
-			out = append(out, aliasMetric{key.service, key.method, key.path, count.(*atomic.Uint64).Load(), true})
-		}
-		return true
-	})
 	slices.SortFunc(out, func(a, b aliasMetric) int {
 		return cmp.Or(strings.Compare(a.Service, b.Service), strings.Compare(a.Path, b.Path), strings.Compare(a.Method, b.Method))
 	})
@@ -119,22 +107,6 @@ func (s *snapshot) aliasReaches(alias *routeAlias, params map[string]string) boo
 	entry := s.routeTable().lookup(alias.key.method, segments)
 	return entry != nil && entry.kind == entryRoute && entry.key == operationKey{alias.key.method, alias.successor} &&
 		entry.route.alias == nil
-}
-
-// announceLegacyPrefix marks a response to a request under a legacy prefix
-// as deprecated, names the canonical path as its successor unless an alias
-// already did, and counts it by the route's template under the prefix.
-func (g *gateway) announceLegacyPrefix(w http.ResponseWriter, service string, binding serviceBinding, legacy string, route registeredRoute, canonical string) {
-	template := route.key.path
-	if !binding.root() {
-		template = strings.TrimPrefix(template, binding.Prefix)
-	}
-	g.aliasHits.counter(aliasCounterKey{service: service, method: route.key.method, path: legacy + template, legacy: true}).Add(1)
-	headers := w.Header()
-	headers.Set("Deprecation", "true")
-	if route.alias == nil {
-		headers.Add("Link", "<"+canonical+`>; rel="successor-version"`)
-	}
 }
 
 // publicURLPath fills a public template with the matched, decoded parameters,

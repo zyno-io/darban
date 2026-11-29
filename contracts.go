@@ -145,10 +145,6 @@ type serviceBinding struct {
 	// service at the root: it owns the first path segments its routes use.
 	Origin string
 	Prefix string
-	// LegacyPrefixes are prefixes the service used to have. A request under
-	// one is served as the same path under the prefix, and announced as
-	// deprecated.
-	LegacyPrefixes []string `json:",omitempty"`
 	// segments are a served root service's first path segments, set when
 	// the snapshot is built, so its cookies stay within them.
 	segments    []string
@@ -206,13 +202,6 @@ func (b serviceBinding) join(suffix string) string {
 	return b.Prefix + suffix
 }
 
-// underOwnLegacyPrefix reports whether a public path is below one of the
-// service's legacy prefixes.
-func (b serviceBinding) underOwnLegacyPrefix(path string) bool {
-	prefix := routePrefix(path)
-	return len(path) > len(prefix)+1 && slices.Contains(b.LegacyPrefixes, prefix)
-}
-
 // owns reports whether a public path is below the prefix.
 func (b serviceBinding) owns(path string) bool {
 	if b.root() {
@@ -231,11 +220,6 @@ func (b serviceBinding) validate(name string, bindings upstreamBindings, local, 
 	if !serviceName.MatchString(name) || (b.Prefix != "" && b.Prefix != rootPrefix && !prefixPath.MatchString(b.Prefix)) ||
 		(b.Mount != "" && !literalPath.MatchString(b.Mount)) {
 		return fmt.Errorf("invalid service binding %q", name)
-	}
-	for i, legacy := range b.LegacyPrefixes {
-		if !prefixPath.MatchString(legacy) || slices.Contains(b.LegacyPrefixes[:i], legacy) || legacy == b.Prefix {
-			return fmt.Errorf("service %q: invalid or repeated legacyPrefixes entry %q", name, legacy)
-		}
 	}
 	extras := make(map[operationKey]bool, len(b.ExtraRoutes))
 	for _, extra := range b.ExtraRoutes {
@@ -345,8 +329,7 @@ type extraRoute struct {
 	Path   string
 	Auth   string
 	// From, when set, is the route's public path, as a rewrite's from.path:
-	// the full path, under the service's prefix or one of its legacy
-	// prefixes. Path stays the upstream path. Without From, the public path
+	// the full path, under the service's prefix. Path stays the upstream path. Without From, the public path
 	// is Path with the mount mapped to the prefix.
 	From string `json:",omitempty"`
 }
@@ -419,7 +402,7 @@ type upstreamBindings struct {
 	// traffic, and not for -print-spec or -report, which need no authorizer.
 	requireAuthz bool
 	// claims maps each first path segment that the bindings reserve, as a
-	// service's prefix or legacy prefix or for Darban itself, to its owner.
+	// service's prefix or for Darban itself, to its owner.
 	// compile sets it; a root service's segments must avoid them.
 	claims map[string]segmentClaim
 }
@@ -444,9 +427,6 @@ func bindingClaims(bindings upstreamBindings) map[string]segmentClaim {
 		}
 		if prefix != rootPrefix {
 			claims[prefix] = segmentClaim{name, "the prefix of bindings.services." + name}
-		}
-		for _, legacy := range binding.LegacyPrefixes {
-			claims[legacy] = segmentClaim{name, "a legacy prefix of bindings.services." + name}
 		}
 	}
 	return claims
@@ -832,20 +812,6 @@ func parseBindings(raw []byte, path string, local, readCA bool) (upstreamBinding
 	}
 	prefixes := make(map[string]string)
 	hosts := make(map[string]string)
-	// A legacy prefix is a first path segment like a prefix, so it collides
-	// with every other prefix and legacy prefix.
-	for _, name := range slices.Sorted(maps.Keys(bindings.Services)) {
-		binding := bindings.Services[name]
-		for _, legacy := range binding.LegacyPrefixes {
-			if other, exists := prefixes[legacy]; exists {
-				return bindings, fmt.Errorf("legacy prefix %s of %q collides with %q", legacy, name, other)
-			}
-			if reason, reserved := reservedPrefixes(bindings)[legacy]; reserved {
-				return bindings, fmt.Errorf("service %q: legacy prefix %s collides with %s", name, legacy, reason)
-			}
-			prefixes[legacy] = name
-		}
-	}
 	roots := 0
 	for _, name := range slices.Sorted(maps.Keys(bindings.Services)) {
 		binding := bindings.Services[name]
@@ -1807,9 +1773,8 @@ type serviceOutcome struct {
 	publish bool
 	enabled bool
 	counts  serviceCounts
-	// segments are a root service's first path segments, and legacyPrefixes
-	// the service's legacy prefixes.
-	segments, legacyPrefixes []string
+	// segments are a root service's first path segments.
+	segments []string
 	// extras are the service's extra routes, public and upstream paths.
 	extras []compiledOperation
 }
@@ -1912,8 +1877,8 @@ func compileService(reg registration, binding serviceBinding, bindings upstreamB
 			public, base = public+"/*", base+"/*"
 		}
 		if extra.From != "" {
-			if !binding.owns(extra.From) && !binding.underOwnLegacyPrefix(extra.From) {
-				return nil, fmt.Errorf("extra route %s %s: from %s is outside the prefix %s and its legacy prefixes", extra.Method, extra.Path, extra.From, binding.Prefix)
+			if !binding.owns(extra.From) {
+				return nil, fmt.Errorf("extra route %s %s: from %s is outside the prefix %s", extra.Method, extra.Path, extra.From, binding.Prefix)
 			}
 			public = extra.From
 			rewritten[operationKey{extra.Method, public}] = true
@@ -1995,12 +1960,8 @@ func rootSegments(unit *serviceUnit, bindings upstreamBindings) ([]string, error
 	}
 	routed := slices.Collect(maps.Keys(unit.native))
 	routed = append(routed, slices.Collect(maps.Keys(unit.aliases))...)
-	// An extra route under the service's own legacy prefix claims nothing:
-	// the bindings already reserve that prefix for the service.
 	for _, extra := range unit.extras {
-		if !unit.binding.underOwnLegacyPrefix(extra.key.path) {
-			routed = append(routed, extra.key)
-		}
+		routed = append(routed, extra.key)
 	}
 	slices.SortFunc(routed, compareOperationKeys)
 	for _, key := range routed {
@@ -2239,7 +2200,6 @@ func compile(regs []registration, bindings upstreamBindings, lastGood map[string
 			outcome.warnings = slices.Sorted(slices.Values(out.aliasWarnings[name]))
 		}
 		outcome.publish, outcome.enabled = binding.published(), binding.enabled()
-		outcome.legacyPrefixes = binding.LegacyPrefixes
 		if unit := accepted[name]; unit != nil {
 			outcome.segments = unit.segments
 			outcome.extras = unit.extras
@@ -2247,7 +2207,7 @@ func compile(regs []registration, bindings upstreamBindings, lastGood map[string
 		report.services[name] = outcome
 	}
 	// A disabled service's prefix, and so its legacy hosts, return 503.
-	// A root service's segments and every legacy prefix do the same.
+	// A root service's segments do the same.
 	for _, name := range slices.Sorted(maps.Keys(accepted)) {
 		if binding := accepted[name].binding; !binding.enabled() {
 			if binding.root() {
@@ -2255,7 +2215,6 @@ func compile(regs []registration, bindings upstreamBindings, lastGood map[string
 			} else {
 				out.unserved = append(out.unserved, binding.Prefix)
 			}
-			out.unserved = append(out.unserved, binding.LegacyPrefixes...)
 		}
 	}
 	// Only bindings entries declare that a service must have a contract, so
@@ -2264,8 +2223,7 @@ func compile(regs []registration, bindings upstreamBindings, lastGood map[string
 	for _, name := range slices.Sorted(maps.Keys(bindings.Services)) {
 		binding := bindings.Services[name]
 		if count[name] == 0 {
-			report.services[name] = serviceOutcome{serving: servingNone, missing: true, publish: binding.published(), enabled: binding.enabled(),
-				legacyPrefixes: binding.LegacyPrefixes}
+			report.services[name] = serviceOutcome{serving: servingNone, missing: true, publish: binding.published(), enabled: binding.enabled()}
 		}
 		if accepted[name] == nil {
 			// A root service without a contract has no segments to close.
@@ -2276,7 +2234,6 @@ func compile(regs []registration, bindings upstreamBindings, lastGood map[string
 			if prefix != rootPrefix {
 				out.unserved = append(out.unserved, prefix)
 			}
-			out.unserved = append(out.unserved, binding.LegacyPrefixes...)
 		}
 	}
 	return out, report

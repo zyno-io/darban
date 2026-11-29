@@ -58,7 +58,7 @@ func writeReport(w io.Writer, regs []registration, bindings upstreamBindings) (b
 			binding = bindings.Services[name]
 		}
 		fmt.Fprintf(w, "  transport: %s\n", transportSummary(binding))
-		if binding.root() || len(binding.LegacyPrefixes) > 0 {
+		if binding.root() {
 			var segments []string
 			if unit := report.accepted[name]; unit != nil {
 				segments = unit.segments
@@ -67,7 +67,7 @@ func writeReport(w io.Writer, regs []registration, bindings upstreamBindings) (b
 			if prefix == "" {
 				prefix = "/" + name
 			}
-			fmt.Fprintf(w, "  routing: prefix=%s segments=%s legacyPrefixes=%s\n", prefix, listOrDash(segments), listOrDash(binding.LegacyPrefixes))
+			fmt.Fprintf(w, "  routing: prefix=%s segments=%s\n", prefix, listOrDash(segments))
 		}
 		if outcome.rejection != "" {
 			fmt.Fprintf(w, "  rejected: %s\n", oneLine(outcome.rejection))

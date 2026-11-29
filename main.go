@@ -162,10 +162,8 @@ type snapshot struct {
 	// legacy host to its service's prefix.
 	owners      map[string]string
 	legacyHosts map[string]string
-	// root is the service with the prefix /, and legacyPrefixes maps each
-	// served service's legacy prefixes to it.
-	root           string
-	legacyPrefixes map[string]string
+	// root is the service with the prefix /.
+	root string
 
 	// unserved holds the prefixes of bound services with no accepted
 	// contract, which fail closed.
@@ -191,13 +189,6 @@ type snapshot struct {
 func (s *snapshot) routeTable() routeTable {
 	s.tableOnce.Do(func() { s.table = newRouteTable(s.routes, s.extras, s.denied, s.passthrough) })
 	return s.table
-}
-
-// isExtra reports whether a matched template is an extra route of the
-// service.
-func (s *snapshot) isExtra(key operationKey, service string) bool {
-	extra, ok := s.extras[key]
-	return ok && extra.service == service
 }
 
 func (s *snapshot) match(method, raw, decoded, legacyPrefix string) routeMatch {
@@ -261,7 +252,6 @@ func (g *gateway) build(compiled candidate) *snapshot {
 		services:         compiled.services,
 		proxies:          make(map[string]*serviceProxy, len(compiled.services)),
 		owners:           maps.Clone(compiled.owners),
-		legacyPrefixes:   make(map[string]string),
 		root:             compiled.root,
 		unserved:         make(map[string]bool, len(compiled.unserved)),
 		denied:           make(map[operationKey]bool, len(compiled.denied)),
@@ -298,9 +288,6 @@ func (g *gateway) build(compiled candidate) *snapshot {
 		active.proxies[name] = g.newServiceProxy(binding)
 		if !binding.root() {
 			active.owners[binding.Prefix] = name
-		}
-		for _, legacy := range binding.LegacyPrefixes {
-			active.legacyPrefixes[legacy] = name
 		}
 		for _, host := range binding.LegacyHosts {
 			active.legacyHosts[host] = binding.Prefix
@@ -394,51 +381,11 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 		writeStatus(w, http.StatusNotFound)
 		return
 	}
-	// A legacy prefix serves the same path under the service's prefix: the
-	// request is matched and sent upstream as that path. RequestURI stays as
-	// sent, so the authorizer's X-Original-URI and X-Original-URL, which a
-	// signature may cover, name the URL the caller used.
-	legacyNamed, exactOwner := "", ""
-	if service, named := active.legacyPrefixes[prefix]; named && legacyPrefix == "" && !active.unserved[prefix] {
-		// An extra route whose public path is under the service's own legacy
-		// prefix is served as written, before the prefix maps the path.
-		if exact := active.match(method, path, r.URL.Path, ""); exact.route != nil && active.isExtra(exact.key, service) {
-			exactOwner = service
-		}
-	}
-	if service, named := active.legacyPrefixes[prefix]; named && exactOwner == "" && legacyPrefix == "" && !active.unserved[prefix] {
-		binding := active.services[service]
-		rest := path[len(prefix):]
-		if rest == "" || rest == "/" {
-			writeStatus(w, http.StatusNotFound)
-			return
-		}
-		canonical := binding.join(rest)
-		r = r.Clone(r.Context())
-		r.URL.Path = binding.join(r.URL.Path[len(prefix):])
-		if r.URL.RawPath != "" {
-			r.URL.RawPath = binding.join(r.URL.RawPath[len(prefix):])
-		}
-		// The first segment is matched decoded, as any segment after a
-		// prefix always was; it must still belong to the same service.
-		legacyNamed, path, prefix = prefix, canonical, routePrefix(r.URL.Path)
-		if binding.root() && !pathSegment.MatchString(strings.TrimPrefix(prefix, "/")) {
-			writeStatus(w, http.StatusNotFound)
-			return
-		}
-		if active.owners[prefix] != service {
-			writeStatus(w, http.StatusNotFound)
-			return
-		}
-	}
 	if active.unserved[prefix] {
 		writeStatus(w, http.StatusServiceUnavailable)
 		return
 	}
 	owner := active.services[active.owners[prefix]]
-	if exactOwner != "" {
-		owner = active.services[exactOwner]
-	}
 	match := active.match(method, path, r.URL.Path, matchPrefix)
 	backendPreflight := false
 	if corsPreflight {
@@ -488,22 +435,10 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 		}
 		g.announceAlias(w, registered.alias, match.params, legacyPrefix != "")
 	}
-	// Responses keep to the legacy prefix only when its own service serves
-	// them; an alias to another service keeps that service's paths.
-	responseLegacy := ""
-	if legacyNamed != "" {
-		service := active.legacyPrefixes[legacyNamed]
-		// The successor is the decoded path, so an encoded segment the
-		// request used does not make it a 404.
-		g.announceLegacyPrefix(w, service, active.services[service], legacyNamed, registered, (&url.URL{Path: r.URL.Path}).EscapedPath())
-		if registered.service == service {
-			responseLegacy = legacyNamed
-		}
-	}
 	// A cookie without a path for a request to a root service's segment is
 	// scoped to that segment, whichever service serves the path.
 	rootSegment := ""
-	if legacyNamed == "" && legacyPrefix == "" && active.root != "" && active.owners[prefix] == active.root {
+	if legacyPrefix == "" && active.root != "" && active.owners[prefix] == active.root {
 		rootSegment = prefix
 	}
 	proxy := active.proxies[registered.service]
@@ -522,7 +457,7 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 	// Anonymous operations and backendAuth services leave authorization to
 	// the backend, with the caller's Authorization.
 	backendAuthorization := !registered.protected || proxy.binding.BackendAuth || backendPreflight
-	g.serveService(w, r, proxy, target, backendAuthorization, preflight, method, upstreamMethod, responseLegacy, rootSegment)
+	g.serveService(w, r, proxy, target, backendAuthorization, preflight, method, upstreamMethod, rootSegment)
 }
 
 func main() {

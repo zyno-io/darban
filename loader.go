@@ -150,7 +150,7 @@ func (r *reconciler) classify(report *compileReport) {
 			if binding, bound := bindings.Services[name]; bound {
 				outcome.state = stateClosed
 				if binding.root() {
-					reason += "; its legacy prefixes and hosts return 503, and its paths 404, until a good contract is seen"
+					reason += "; its legacy hosts return 503, and its paths 404, until a good contract is seen"
 				} else {
 					reason += "; its prefix returns 503 until a good contract is seen"
 				}

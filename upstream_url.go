@@ -153,9 +153,6 @@ func resolveBinding(reg registration, bindings upstreamBindings) (serviceBinding
 		if other != name && reserved == binding.Prefix {
 			return binding, "", fmt.Errorf("prefix %s is reserved by bindings.services.%s", binding.Prefix, other)
 		}
-		if other != name && slices.Contains(bindings.Services[other].LegacyPrefixes, binding.Prefix) {
-			return binding, "", fmt.Errorf("prefix %s is a legacy prefix of bindings.services.%s", binding.Prefix, other)
-		}
 	}
 	if reason, reserved := reservedPrefixes(bindings)[binding.Prefix]; reserved {
 		return binding, "", fmt.Errorf("prefix %s collides with %s", binding.Prefix, reason)

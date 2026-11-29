@@ -35,9 +35,8 @@ contract:
 - a line per service with `publish`, its state and its counts, then its
   transport (origin, mount, `upstreamHost`, `legacyHosts`, long-response
   settings, `backendAuth`, `backendCORS`, `forwardRequestHeaders`,
-  `debugOrigin` and `enabled`), for a root service or one with legacy
-  prefixes a `routing:` line with its prefix, root segments and legacy
-  prefixes, and any rejection or warning. A bindings entry without a contract shows as
+  `debugOrigin` and `enabled`), for a root service a `routing:` line with
+  its prefix and root segments, and any rejection or warning. A bindings entry without a contract shows as
   `state=missing`, and a disabled service as `state=disabled`;
 - a line per contract operation:
   `METHOD path service visibility documented=yes|no -> outcome`;
@@ -144,8 +143,7 @@ Every field is optional.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `prefix` | `spec.prefix`, else `/<name>` | The public path segment, or `/` for one root service (see [Root service and legacy prefixes](#root-service-and-legacy-prefixes)). |
-| `legacyPrefixes` | none | Former prefixes that still reach the service, deprecated. |
+| `prefix` | `spec.prefix`, else `/<name>` | The public path segment, or `/` for one root service (see [Root service](#root-service)). |
 | `origin` | from `spec.upstream` | The upstream's scheme, host and port: a private Service. |
 | `mount` | path of `spec.upstream` | The upstream path that `prefix` stands for. |
 | `enabled` | `true` | `false` serves nothing, with `503`, and keeps the prefix. |
@@ -167,7 +165,6 @@ Startup fails on:
 - an invalid value;
 - two services with the same effective prefix (a `prefix`, or `/<name>`
   without one), or more than one with the prefix `/`;
-- a legacy prefix that is another one, or any service's prefix, or reserved;
 - a prefix that is the first segment of `openapi.yamlPath`,
   `openapi.jsonPath` or `authorization.path`;
 - a legacy host used twice, or equal to `hostname`, or on a service with a
@@ -233,8 +230,8 @@ such as probes, static assets and event streams:
 - `auth` is `gateway` (the authorizer decides, which needs `authz`) or
   `none` (the backend does). A `backendAuth` service takes only `none`.
 - `from`, when set, is the route's public path, as a rewrite's `from.path`:
-  the full path, under the service's prefix or one of its legacy prefixes,
-  such as `{"method": "GET", "path": "/healthz", "from": "/suite/healthz"}`.
+  the full path, under the service's prefix, such as
+  `{"method": "GET", "path": "/internal/status", "from": "/catalog/status"}`.
   `path` stays the upstream path the request is sent to. Without `from`,
   the public path is `path` with the mount mapped to the prefix, as before.
   `from` is an operation path that ends in `/*` exactly when `path` does,
@@ -341,7 +338,7 @@ is never forwarded under its own name. `X-Real-IP` is set
 after every other header, so neither a copied request header nor an identity
 header the authorizer returns can change it.
 
-## Root service and legacy prefixes
+## Root service
 
 One service may set `prefix: /` in its bindings entry. Its operations route
 and publish at their own paths, so `/crm/contacts` is served as
@@ -349,7 +346,7 @@ and publish at their own paths, so `/crm/contacts` is served as
 prefix `/crm` keeps its URLs.
 
 ```json
-"suite": {"prefix": "/", "legacyPrefixes": ["/suite"]}
+"suite": {"prefix": "/"}
 ```
 
 - The root service owns exactly the first path segments its routes use: its
@@ -357,9 +354,8 @@ prefix `/crm` keeps its URLs.
   routes. Each becomes a prefix of its own, shown as `segments` in `/status`
   and in `-report`, and `-check-contract` prints them. Each must be a
   literal, so a route such as `/{tenant}/x` is rejected.
-- A segment that another bindings entry reserves (its prefix or a legacy
-  prefix), one of its own legacy prefixes, or the first segment of
-  `openapi.yamlPath`, `openapi.jsonPath` or `authorization.path` rejects
+- A segment that another bindings entry reserves (its prefix), or the first
+  segment of `openapi.yamlPath`, `openapi.jsonPath` or `authorization.path`, rejects
   the root contract. A segment that is the prefix of a discovered contract
   conflicts like two contracts with one prefix: the older contract keeps it.
 - Every other path returns `404` as before, including unmatched paths under a
@@ -380,34 +376,9 @@ prefix `/crm` keeps its URLs.
   it stays unready, so a rollout or scale-out stalls instead of serving
   without it; a pod that was ready stays ready. `-report` and
   `-check-contract` show the collision as the root's rejection.
-- An extra route whose public path (`from`) is under the service's own
-  legacy prefix, such as `/suite/healthz` for the upstream `/healthz`, claims
-  no root segment: the bindings already reserve the legacy prefix for the
-  service, and `/healthz` returns `404`. It is served as written, ahead of
-  the legacy prefix's mapping, and is not deprecated. If the legacy prefix
-  is later removed, `/suite` becomes one of the root service's segments,
-  which no other service's prefix may then take.
-
-`legacyPrefixes`, on any service, lists former prefixes. A request for
-`/suite/X` is served exactly as `/X`, the same path under the service's
-prefix, would be: the same matching, guards, authorization, CORS,
-preflights and transport, and the upstream gets the canonical path. The
-authorizer's `X-Original-URI` and `X-Original-URL`, and a `backendAuth`
-backend's, keep the URL as sent, since a request signature covers it. The
-first segment after the legacy prefix is matched decoded, as it was below a
-prefix, and must belong to the same service. When the service itself
-serves the response, `Location` and cookie paths keep to the legacy prefix:
-`Path=/crm` becomes `Path=/suite/crm`. A cookie without a path is left to
-the browser, whose default stays inside the prefix. An alias to another
-service keeps that service's paths, as on the canonical path. Its
-responses add `Deprecation: true` and `Link: <canonical path>;
-rel="successor-version"`, the decoded canonical path (an alias's own link
-wins), `/metrics` counts them
-under `aliases` with `"legacy": true` and the route's template under the
-legacy prefix, and they are never published. A legacy prefix reaches only its
-own service: `/suite/sales/items` returns `404`. It returns `503` while its
-service has no accepted contract or is disabled. A contract whose prefix is
-another service's legacy prefix is rejected.
+- A root service's `healthz` is an ordinary extra route,
+  `{"method": "GET", "path": "/healthz", "auth": "none"}`, which makes
+  `/healthz` one of its segments.
 
 ## Public paths and SDK names
 
@@ -987,8 +958,7 @@ bindings entry without a contract:
   that the active snapshot routes, documents and denies.
 - `warnings` lists the service's rewrites that are denied although their
   target is served.
-- `segments` lists a root service's first path segments, and
-  `legacyPrefixes` the service's legacy prefixes.
+- `segments` lists a root service's first path segments.
 
 The endpoint returns `503` during startup or drain. The chart's Role covers its own namespace. Allow the gateway's
 ServiceAccount to list and watch EndpointSlices in every other namespace named

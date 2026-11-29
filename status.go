@@ -42,10 +42,8 @@ type contractStatus struct {
 	Documented int      `json:"documented"`
 	Denied     int      `json:"denied"`
 	Warnings   []string `json:"warnings,omitempty"`
-	// Segments are the first path segments a service with the prefix / owns,
-	// and LegacyPrefixes the prefixes that still reach the service.
-	Segments       []string `json:"segments,omitempty"`
-	LegacyPrefixes []string `json:"legacyPrefixes,omitempty"`
+	// Segments are the first path segments a service with the prefix / owns.
+	Segments []string `json:"segments,omitempty"`
 	// ExtraRoutes are the service's extra routes, by public path and the
 	// upstream path each is sent to.
 	ExtraRoutes   []extraRouteStatus `json:"extraRoutes,omitempty"`
@@ -71,7 +69,7 @@ func (s *contractStatusStore) update(report compileReport, now time.Time) {
 		entry := contractStatus{Service: name, Serving: outcome.serving, Rejected: outcome.rejection != "", Missing: outcome.missing,
 			State: outcome.state, Reason: outcome.reason, Enabled: outcome.enabled, Publish: outcome.publish,
 			Routes: outcome.counts.routes, Documented: outcome.counts.documented, Denied: outcome.counts.denied,
-			Warnings: outcome.warnings, Segments: outcome.segments, LegacyPrefixes: outcome.legacyPrefixes}
+			Warnings: outcome.warnings, Segments: outcome.segments}
 		for _, extra := range outcome.extras {
 			entry.ExtraRoutes = append(entry.ExtraRoutes, extraRouteStatus{extra.key.method, extra.key.path, extra.path})
 		}
