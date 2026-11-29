@@ -102,17 +102,25 @@ func (c contractCheck) run(w io.Writer, bindings upstreamBindings) error {
 			routed[route.key] = true
 		}
 	}
-	// An alias of an internal operation, or into one, is denied without a
-	// warning; the check fails on it too.
-	if unit := report.accepted[c.service]; unit != nil {
+	// The gateway answers an alias of an internal operation, or into one,
+	// and one of an operation the bindings' operations leave out, with 404,
+	// so the check fails on them. A disabled service answers everything with
+	// 503, so its aliases are not checked.
+	note := ""
+	if unit := report.accepted[c.service]; unit != nil && !unit.binding.enabled() {
+		note = " (disabled: every request gets 503)"
+	} else if unit != nil {
 		for _, from := range slices.SortedFunc(maps.Keys(unit.aliases), compareOperationKeys) {
 			if !routed[from] {
 				return fmt.Errorf("service %s: alias %s %s is denied: its source or target is internal", c.service, from.method, from.path)
 			}
 		}
+		for _, from := range slices.SortedFunc(maps.Keys(unit.unselectedAliases), compareOperationKeys) {
+			return fmt.Errorf("service %s: alias %s %s is refused: bindings.services.%s.operations leaves its operation out", c.service, from.method, from.path, c.service)
+		}
 	}
-	_, err = fmt.Fprintf(w, "contract %s ok: routes=%d documented=%d denied=%d aliases=%d\n",
-		c.service, outcome.counts.routes, outcome.counts.documented, outcome.counts.denied, aliases)
+	_, err = fmt.Fprintf(w, "contract %s ok: routes=%d documented=%d denied=%d aliases=%d%s\n",
+		c.service, outcome.counts.routes, outcome.counts.documented, outcome.counts.denied, aliases, note)
 	return err
 }
 

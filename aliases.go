@@ -89,6 +89,26 @@ func (g *gateway) announceAlias(w http.ResponseWriter, alias *routeAlias, params
 	headers.Add("Link", "<"+successor+`>; rel="successor-version"`)
 }
 
+// aliasReaches reports whether an alias's successor path, filled with the
+// decoded parameters the alias matched, is matched as the alias's own target
+// route: not a literal sibling, a denied or unselected operation, an extra
+// route or another alias.
+func (s *snapshot) aliasReaches(alias *routeAlias, params map[string]string) bool {
+	segments := strings.Split(strings.TrimPrefix(alias.successor, "/"), "/")
+	for i, segment := range segments {
+		if parameterSegment(segment) {
+			value, ok := params[strings.Trim(segment, "{}")]
+			if !ok {
+				return false
+			}
+			segments[i] = value
+		}
+	}
+	entry := s.routeTable().lookup(alias.key.method, segments)
+	return entry != nil && entry.kind == entryRoute && entry.key == operationKey{alias.key.method, alias.successor} &&
+		entry.route.alias == nil
+}
+
 // publicURLPath fills a public template with the matched, decoded parameters,
 // each escaped as one path segment.
 func publicURLPath(template string, params map[string]string) string {

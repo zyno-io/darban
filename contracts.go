@@ -845,9 +845,16 @@ func importValue(value any, names bool, service string, source sourceDoc, out ma
 			}
 			switch key {
 			case visibilityExtension:
-				// The marker decides publication; it is never published.
-				if text, ok := val.(string); !ok || !operationVisibility(text).valid() {
+				// The marker decides publication; it is never published. A hidden
+				// property is dropped before it is imported, so a hidden marker
+				// reached here is on a schema the document would publish, which
+				// fails closed.
+				text, ok := val.(string)
+				if !ok || !operationVisibility(text).valid() {
 					return nil, fmt.Errorf("%s must be public, unlisted, or internal", visibilityExtension)
+				}
+				if _, unlisted := out[unlistedOutput]; !unlisted && operationVisibility(text) != visibilityPublic {
+					return nil, fmt.Errorf("%s: %s hides only a property's schema; this schema is published elsewhere", visibilityExtension, text)
 				}
 				continue
 			case "properties":
@@ -922,11 +929,10 @@ func importValue(value any, names bool, service string, source sourceDoc, out ma
 				copy[key] = expanded
 			}
 		}
-		if required, ok := copy["required"].([]any); ok && len(hidden) > 0 {
-			copy["required"] = slices.DeleteFunc(required, func(name any) bool {
-				text, ok := name.(string)
-				return ok && slices.Contains(hidden, text)
-			})
+		if !names {
+			if err := publishHidden(item, copy, hidden, source); err != nil {
+				return nil, err
+			}
 		}
 		if !names {
 			// A discriminator without a full mapping infers each oneOf or anyOf
@@ -962,28 +968,147 @@ func importValue(value any, names bool, service string, source sourceDoc, out ma
 	}
 }
 
-// hiddenSchema reports whether a property's schema is marked
-// x-darban-visibility unlisted or internal, itself or, for a plain reference,
-// the component schema it references. Such a property is not published.
-func hiddenSchema(value any, source sourceDoc) (bool, error) {
-	schema, _ := value.(map[string]any)
-	marker, marked := schema[visibilityExtension]
-	if !marked {
+// unlistedOutput marks the component map of unlisted operations, which is
+// checked but never published, so hidden schemas may be imported into it.
+const unlistedOutput = "\x00unlisted"
+
+// schemaChain returns a schema and the schemas it stands for: the component
+// schema a $ref names, and the single $ref of an allOf wrapper, followed to
+// the end and without cycles.
+func schemaChain(value any, source sourceDoc) []map[string]any {
+	var chain []map[string]any
+	seen := make(map[string]bool)
+	for schema, _ := value.(map[string]any); schema != nil; {
+		chain = append(chain, schema)
 		ref, _ := schema["$ref"].(string)
+		if parts, _ := schema["allOf"].([]any); ref == "" && len(parts) == 1 {
+			ref, _ = parts[0].(map[string]any)["$ref"].(string)
+		}
 		name, found := strings.CutPrefix(ref, "#/components/schemas/")
-		if !found {
-			return false, nil
+		if !found || seen[name] {
+			break
 		}
-		component, _ := source.Components["schemas"][name].(map[string]any)
-		if marker, marked = component[visibilityExtension]; !marked {
-			return false, nil
+		seen[name] = true
+		schema, _ = source.Components["schemas"][name].(map[string]any)
+	}
+	return chain
+}
+
+// hiddenSchema reports whether a property's schema is marked
+// x-darban-visibility unlisted or internal: itself, or a schema it stands for
+// through references and single-reference allOf wrappers. Such a property is
+// not published.
+func hiddenSchema(value any, source sourceDoc) (bool, error) {
+	hidden := false
+	for _, schema := range schemaChain(value, source) {
+		marker, marked := schema[visibilityExtension]
+		if !marked {
+			continue
+		}
+		text, ok := marker.(string)
+		if !ok || !operationVisibility(text).valid() {
+			return false, fmt.Errorf("%s must be public, unlisted, or internal", visibilityExtension)
+		}
+		hidden = hidden || operationVisibility(text) != visibilityPublic
+	}
+	return hidden, nil
+}
+
+// hiddenNames returns the hidden properties of a schema: its own, those of
+// the schemas it stands for, and those of its allOf parts, which a published
+// object combines.
+func hiddenNames(value any, source sourceDoc, seen map[string]bool) (map[string]bool, error) {
+	names := make(map[string]bool)
+	for _, schema := range schemaChain(value, source) {
+		properties, _ := schema["properties"].(map[string]any)
+		for name, property := range properties {
+			hidden, err := hiddenSchema(property, source)
+			if err != nil {
+				return nil, err
+			}
+			if hidden {
+				names[name] = true
+			}
+		}
+		parts, _ := schema["allOf"].([]any)
+		for _, part := range parts {
+			ref, _ := part.(map[string]any)["$ref"].(string)
+			if ref != "" {
+				if seen[ref] {
+					continue
+				}
+				seen[ref] = true
+			}
+			more, err := hiddenNames(part, source, seen)
+			if err != nil {
+				return nil, err
+			}
+			maps.Copy(names, more)
 		}
 	}
-	text, ok := marker.(string)
-	if !ok || !operationVisibility(text).valid() {
-		return false, fmt.Errorf("%s must be public, unlisted, or internal", visibilityExtension)
+	return names, nil
+}
+
+// publishHidden removes hidden property names from what refers to them in
+// an imported schema or media type: required, here and in the inline allOf
+// parts, and a media type's encoding. A referenced part that requires one, or
+// a discriminator on one, rejects the contract, since it cannot be changed
+// for this use alone.
+func publishHidden(source, imported map[string]any, own []string, doc sourceDoc) error {
+	names, err := hiddenNames(source, doc, make(map[string]bool))
+	if err != nil {
+		return err
 	}
-	return operationVisibility(text) != visibilityPublic, nil
+	for _, name := range own {
+		names[name] = true
+	}
+	if schema, ok := source["schema"]; ok {
+		if encoding, ok := imported["encoding"].(map[string]any); ok {
+			hidden, err := hiddenNames(schema, doc, make(map[string]bool))
+			if err != nil {
+				return err
+			}
+			for name := range hidden {
+				delete(encoding, name)
+			}
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	filter := func(schema map[string]any) {
+		if required, ok := schema["required"].([]any); ok {
+			schema["required"] = slices.DeleteFunc(required, func(name any) bool {
+				text, ok := name.(string)
+				return ok && names[text]
+			})
+		}
+	}
+	filter(imported)
+	if discriminator, ok := source["discriminator"].(map[string]any); ok {
+		if name, _ := discriminator["propertyName"].(string); names[name] {
+			return fmt.Errorf("discriminator property %q is hidden", name)
+		}
+	}
+	parts, _ := imported["allOf"].([]any)
+	for i, part := range parts {
+		inline, _ := part.(map[string]any)
+		if _, reference := inline["$ref"]; reference {
+			for _, schema := range schemaChain(source["allOf"].([]any)[i], doc) {
+				required, _ := schema["required"].([]any)
+				for _, name := range required {
+					if text, ok := name.(string); ok && names[text] {
+						return fmt.Errorf("a referenced allOf part requires the hidden property %q", text)
+					}
+				}
+			}
+			continue
+		}
+		if inline != nil {
+			filter(inline)
+		}
+	}
+	return nil
 }
 
 // discriminatorObject returns a Discriminator Object: a string propertyName,
@@ -1345,9 +1470,9 @@ type serviceUnit struct {
 	// unselectedAliases are the aliases of operations the binding's
 	// operations leave out, refused like them, for the report.
 	unselectedAliases map[operationKey]aliasTarget
-	denied        []operationKey
-	passthrough   []operationKey
-	extras        []compiledOperation
+	denied            []operationKey
+	passthrough       []operationKey
+	extras            []compiledOperation
 }
 
 const (
@@ -1501,7 +1626,10 @@ var rewriteMethods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "
 
 // checkAliasShapes rejects an alias whose method and path shape is that of
 // another alias, an operation, internal and unselected ones included, or an
-// extra route of the service, so no alias can capture or shadow another route.
+// extra route of the service, so no two routes of one shape compete for a
+// path. Templates of other shapes can still match one path, as for any
+// operations: the matcher decides, and serve matches an alias's successor
+// path again, so an alias serves only its own target.
 // A rewrite of one of the service's own operations, at exactly its path,
 // replaces it, as rewrites always have.
 func checkAliasShapes(unit *serviceUnit) error {
@@ -2007,24 +2135,26 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 		published[from] = target
 	}
 	// An alias preflights like its target: where the target has an OPTIONS
-	// operation, the alias gets one too, unless the owner already routes
-	// OPTIONS on a path of that shape.
-	optionShapes := make(map[string]bool)
+	// operation, the alias gets one too, unless any OPTIONS route, denial or
+	// unselected operation could match a path of the alias, so the derived
+	// one never stands in for another.
+	var optionPaths []string
 	for _, keys := range [][]operationKey{slices.Collect(maps.Keys(native)), slices.Collect(maps.Keys(aliases)), out.denied, out.passthrough} {
 		for _, key := range keys {
 			if key.method == http.MethodOptions {
-				optionShapes[pathShape(key.path)] = true
+				optionPaths = append(optionPaths, key.path)
 			}
 		}
 	}
 	for _, extra := range out.extras {
 		if extra.key.method == http.MethodOptions {
-			optionShapes[pathShape(extra.key.path)] = true
+			optionPaths = append(optionPaths, extra.key.path)
 		}
 	}
 	for _, from := range slices.SortedFunc(maps.Keys(aliases), compareOperationKeys) {
 		routed, ok := published[from]
-		if !ok || routed.alias == nil || from.method == http.MethodOptions || optionShapes[pathShape(from.path)] {
+		if !ok || routed.alias == nil || from.method == http.MethodOptions ||
+			slices.ContainsFunc(optionPaths, func(path string) bool { return templatesOverlap(path, from.path) }) {
 			continue
 		}
 		successor := operationKey{http.MethodOptions, routed.alias.successor}
@@ -2041,12 +2171,12 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 			rewrite: routed.alias.rewrite, derived: true}
 		published[key] = target
 		keyOwners[key] = routed.alias.owner
-		optionShapes[pathShape(from.path)] = true
+		optionPaths = append(optionPaths, from.path)
 	}
 	paths := make(map[string]map[string]any)
 	tags := make(documentTags)
 	operationIDs := make(map[string]operationKey)
-	unlistedComponents := make(map[string]map[string]any)
+	unlistedComponents := map[string]map[string]any{unlistedOutput: nil}
 	documentedSources := make(map[string]*sourceDoc)
 	out.counts = make(map[string]serviceCounts, len(units))
 	count := func(owner string, update func(*serviceCounts)) {
@@ -2183,6 +2313,32 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 	}
 	out.revision = hex.EncodeToString(hash.Sum(nil))
 	return out, nil
+}
+
+// templatesOverlap reports whether some path could match both templates. A
+// parameter or a template inside a segment may match any segment, and an
+// extra route's trailing /* any rest of the path, so it errs towards true.
+func templatesOverlap(a, b string) bool {
+	as, bs := strings.Split(a, "/"), strings.Split(b, "/")
+	if as[len(as)-1] == "*" || bs[len(bs)-1] == "*" {
+		if bs[len(bs)-1] == "*" {
+			as, bs = bs, as
+		}
+		as = as[:len(as)-1]
+		if len(bs) < len(as) {
+			return false
+		}
+		bs = bs[:len(as)]
+	}
+	if len(as) != len(bs) {
+		return false
+	}
+	for i := range as {
+		if as[i] != bs[i] && !strings.Contains(as[i], "{") && !strings.Contains(bs[i], "{") {
+			return false
+		}
+	}
+	return true
 }
 
 func cmpBool(a, b bool) int {

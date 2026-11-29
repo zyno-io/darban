@@ -388,6 +388,13 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 	}
 	registered := *match.route
 	if registered.alias != nil {
+		// A parameter can hold a value the target's routes treat differently,
+		// such as a literal sibling or an internal path, so the alias serves
+		// only what its successor path reaches as itself.
+		if !active.aliasReaches(registered.alias, match.params) {
+			writeStatus(w, http.StatusNotFound)
+			return
+		}
 		g.announceAlias(w, registered.alias, match.params, legacyPrefix != "")
 	}
 	proxy := active.proxies[registered.service]

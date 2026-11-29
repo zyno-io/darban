@@ -72,8 +72,12 @@ collisions with them count, and the service's own entry there supplies its
 `spec.upstream`, `spec.prefix`, `spec.rewrites` and `spec.defaultVisibility`.
 `-rewrites` (a YAML or JSON list), `-upstream` and `-prefix` replace those.
 It prints `contract <service> ok: ...` with the counts and exits `0`, or
-prints the reason and exits `1` when the contract would be rejected or one of
-its aliases would be denied. It does not read `upstreamTLS.caFile`.
+prints the reason and exits `1` when the contract would be rejected or the
+gateway would answer one of its aliases with `404`: a rewrite whose target is
+not served, an alias of an `internal` operation or into one, or an alias of
+an operation the service's `operations` leave out. A service with
+`enabled: false` answers everything with `503`, so its aliases are not
+checked, and the line says so. It does not read `upstreamTLS.caFile`.
 
 ## Services
 
@@ -448,9 +452,16 @@ properties:
   legacy: {$ref: '#/components/schemas/Legacy'} # Legacy is marked unlisted
 ```
 
-- A property is hidden when its own schema has the marker, or when it is a
-  plain `$ref` to a component schema that has it. A component referenced only
-  by hidden properties is not imported.
+- A property is hidden when its own schema has the marker, or a schema it
+  stands for through `$ref` chains and single-`$ref` `allOf` wrappers. A
+  component referenced only by hidden properties is not imported.
+- Hidden names also leave `required` in the schema's inline `allOf` parts and
+  a media type's `encoding`. A referenced `allOf` part that requires one, or
+  a discriminator whose `propertyName` is hidden, rejects the contract.
+- A hidden marker anywhere a published document would include the schema, as
+  `items`, `additionalProperties`, a response body or a discriminator mapping
+  target, rejects the contract instead of publishing it. Unlisted operations,
+  which are not published, may use such schemas.
 - It applies to operations' inline schemas and to the components they
   import, at any depth.
 - The marker is removed everywhere in the document, `public` included. Any
@@ -591,14 +602,19 @@ rewrites:
   An unlisted target, or an owner with `publish: false`, keeps it out too.
 - `deprecated: true` adds `Deprecation: true` to its responses, and `sunset`,
   an RFC 3339 timestamp or HTTP-date, adds `Sunset` as an HTTP-date.
+- An alias serves only its own target: its successor path, filled with the
+  matched parameters, is matched again, and the request returns `404` unless
+  that reaches the target, not a literal sibling such as `/items/admin` for
+  `/items/{id}`, an `internal` or unselected operation, or an extra route.
 - Every alias response carries `Link: <canonical path>; rel="successor-version"`:
   the target's public path with the request's parameters. On a legacy host it
   is an absolute URL on the canonical hostname.
 - An alias of an `internal` operation is denied with it, and one of an
   operation the service's `operations` leave out is refused like it.
 - Where the target has an `OPTIONS` operation, the alias gets one too, unless
-  the owner routes `OPTIONS` on a path of that shape, so a preflight on the
-  alias behaves exactly like one on its target. A preflight for another
+  an `OPTIONS` route, denial or unselected operation of the owner could match
+  one of the alias's paths, so a preflight on the alias behaves exactly like
+  one on its target. A preflight for another
   method on the same path is decided by that method's route, as without the
   alias.
 

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -683,6 +684,219 @@ func TestCheckContract(t *testing.T) {
 	} {
 		if err := test.check.run(new(bytes.Buffer), bindings); err == nil || !strings.Contains(err.Error(), test.want) {
 			t.Errorf("%s: %v, want %q", name, err, test.want)
+		}
+	}
+}
+
+// An alias parameter must not reach a route of the target other than the
+// alias's own target: a literal sibling, an internal or unselected
+// operation, a pattern operation or an extra route.
+func TestAliasParametersReachOnlyTheirTarget(t *testing.T) {
+	const shop = `openapi: 3.1.0
+paths:
+  /items/{id}:
+    get:
+      operationId: getItem
+      security: []
+      x-darban-policy: anonymous
+      x-darban-aliases: [{path: '/old/{id}'}]
+      responses: {'200': {description: OK}}
+  /items/admin:
+    get:
+      operationId: itemAdmin
+      security: [{account: []}]
+      responses: {'200': {description: OK}}
+  /items/secret:
+    get:
+      x-darban-visibility: internal
+  /items/unselected:
+    get:
+      operationId: unselected
+      security: []
+      x-darban-policy: anonymous
+      responses: {'200': {description: OK}}
+  /items/{id}:batch:
+    get:
+      x-darban-visibility: internal
+components:
+  securitySchemes:
+    account: {type: http, scheme: bearer}
+`
+	const sales = `openapi: 3.1.0
+paths:
+  /receipts/{tabId}:
+    get:
+      operationId: receipt
+      security: []
+      x-darban-policy: anonymous
+      responses: {'200': {description: OK}}
+  /receipts/internal:
+    get:
+      x-darban-visibility: internal
+components:
+  securitySchemes:
+    account: {type: http, scheme: bearer}
+`
+	selection := []operationSelection{{Method: "get", Path: "/items/{id}"}, {Method: "get", Path: "/items/admin"}}
+	r := newAliasRig(t, nil, serviceBinding{Operations: selection, ExtraRoutes: []extraRoute{{Method: "GET", Path: "/items/health", Auth: extraAuthNone}}},
+		serviceBinding{},
+		registration{serviceName: "shop", openAPI: shop, rewrites: `[{from: {method: GET, path: '/shop/x/{tabId}'}, to: {serviceName: sales, path: '/receipts/{tabId}'}}]`},
+		registration{serviceName: "sales", openAPI: sales, rewrites: "[]"})
+	for _, path := range []string{"/shop/old/admin", "/shop/old/secret", "/shop/old/unselected", "/shop/old/7:batch", "/shop/old/health", "/shop/x/internal"} {
+		if res := r.do("GET", api, path, nil); res.Code != http.StatusNotFound || len(r.upstream) != 0 || r.authorized {
+			t.Errorf("GET %s = %d %q authorized=%v", path, res.Code, r.sent(), r.authorized)
+		}
+	}
+	for path, sent := range map[string]string{"/shop/old/7": "shop GET /items/7", "/shop/x/9": "sales GET /receipts/9"} {
+		if res := r.do("GET", api, path, nil); res.Code != http.StatusTeapot || r.sent() != sent {
+			t.Errorf("GET %s = %d %q", path, res.Code, r.sent())
+		}
+	}
+}
+
+// A derived OPTIONS alias is not made where another OPTIONS route, denial
+// or unselected operation of the owner could match the alias's paths, so it
+// never takes them from that route.
+func TestDerivedOptionsKeepsOverlappingOptionsRoutes(t *testing.T) {
+	const sales = `openapi: 3.1.0
+paths:
+  /widgets/one:
+    get:
+      operationId: salesWidget
+      security: []
+      x-darban-policy: anonymous
+      responses: {'200': {description: OK}}
+    options:
+      operationId: salesWidgetOptions
+      security: []
+      x-darban-policy: anonymous
+      responses: {'204': {description: OK}}
+`
+	for _, test := range []struct {
+		name, options string
+		code          int
+		sent          string
+		authorized    bool
+	}{
+		{"protected", "    options:\n      operationId: shopOptions\n      security: [{account: []}]\n      responses: {'204': {description: OK}}\n",
+			http.StatusTeapot, "shop OPTIONS /widgets/one", true},
+		{"internal", "    options:\n      x-darban-visibility: internal\n", http.StatusNotFound, "", false},
+	} {
+		shop := "openapi: 3.1.0\npaths:\n  /widgets/{x}:\n" + test.options +
+			"components:\n  securitySchemes:\n    account: {type: http, scheme: bearer}\n"
+		r := newAliasRig(t, nil, serviceBinding{}, serviceBinding{},
+			registration{serviceName: "shop", openAPI: shop, rewrites: `[{from: {method: GET, path: /shop/widgets/one}, to: {serviceName: sales, path: /widgets/one}}]`},
+			registration{serviceName: "sales", openAPI: sales, rewrites: "[]"})
+		for _, headers := range []http.Header{nil, {"Origin": {"https://app.example.net"}, "Access-Control-Request-Method": {"POST"}}} {
+			res := r.do("OPTIONS", api, "/shop/widgets/one", headers)
+			if res.Code != test.code || r.sent() != test.sent || r.authorized != test.authorized {
+				t.Errorf("%s %v: OPTIONS = %d %q authorized=%v", test.name, headers, res.Code, r.sent(), r.authorized)
+			}
+		}
+		// The GET alias itself still serves.
+		if res := r.do("GET", api, "/shop/widgets/one", nil); res.Code != http.StatusTeapot || r.sent() != "sales GET /widgets/one" {
+			t.Errorf("%s: alias = %d %q", test.name, res.Code, r.sent())
+		}
+	}
+}
+
+// Hidden properties do not leak through sibling allOf parts, encodings,
+// reference chains or wrappers, and a hidden schema in a published position
+// rejects the contract.
+func TestHiddenPropertiesFailClosed(t *testing.T) {
+	contract := func(body, components string) string {
+		return `openapi: 3.1.0
+paths:
+  /items:
+    post:
+      operationId: createItem
+      security: []
+      x-darban-policy: anonymous
+      requestBody:
+        content:
+` + body + `      responses: {'200': {description: OK}}
+components:
+  schemas:
+    Hidden: {type: string, x-darban-visibility: internal}
+    Chain: {$ref: '#/components/schemas/Hidden'}
+    Base:
+      type: object
+      required: [secret]
+      properties: {secret: {type: string}}
+` + components
+	}
+	published := func(t *testing.T, openAPI string) string {
+		t.Helper()
+		compiled, _ := compose(t, docsBindings("shop"), registration{serviceName: "shop", rewrites: "[]", openAPI: openAPI})
+		return string(compiled.specJSON)
+	}
+	text := published(t, contract(`          multipart/form-data:
+            schema:
+              allOf:
+                - type: object
+                  properties:
+                    secret: {type: string, x-darban-visibility: unlisted}
+                    chained: {$ref: '#/components/schemas/Chain'}
+                    wrapped: {allOf: [{$ref: '#/components/schemas/Hidden'}], description: wrapped}
+                    name: {type: string}
+                - required: [secret, chained, wrapped, name]
+            encoding:
+              secret: {contentType: text/plain}
+              name: {contentType: text/plain}
+`, ""))
+	for _, absent := range []string{`"secret"`, `"chained"`, `"wrapped"`, `shop.Hidden`, `shop.Chain`, visibilityExtension} {
+		if strings.Contains(text, absent) {
+			t.Errorf("%s is published:\n%s", absent, text)
+		}
+	}
+	if !strings.Contains(text, `"required":["name"]`) || !strings.Contains(text, `"encoding":{"name":`) {
+		t.Errorf("required or encoding not kept for name:\n%s", text)
+	}
+	// An unlisted operation may use a hidden schema: it is not published.
+	unlisted := strings.Replace(contract(`          application/json:
+            schema: {$ref: '#/components/schemas/Hidden'}
+`, ""), "      security: []\n", "      security: []\n      x-darban-visibility: unlisted\n", 1)
+	published(t, unlisted)
+
+	for name, test := range map[string]struct{ body, components, want string }{
+		"items":                    {"          application/json:\n            schema: {type: array, items: {$ref: '#/components/schemas/Hidden'}}\n", "", "hides only a property"},
+		"additionalProperties":     {"          application/json:\n            schema: {type: object, additionalProperties: {$ref: '#/components/schemas/Chain'}}\n", "", "hides only a property"},
+		"body":                     {"          application/json:\n            schema: {$ref: '#/components/schemas/Hidden'}\n", "", "hides only a property"},
+		"inline non-property":      {"          application/json:\n            schema: {type: array, items: {type: string, x-darban-visibility: unlisted}}\n", "", "hides only a property"},
+		"discriminator mapping":    {"          application/json:\n            schema: {oneOf: [{$ref: '#/components/schemas/Pet'}], discriminator: {propertyName: kind, mapping: {h: '#/components/schemas/Hidden'}}}\n", "    Pet: {type: object, properties: {kind: {type: string}}}\n", "hides only a property"},
+		"hidden discriminator":     {"          application/json:\n            schema: {$ref: '#/components/schemas/Pet'}\n", "    Pet:\n      type: object\n      discriminator: {propertyName: kind}\n      properties: {kind: {type: string, x-darban-visibility: internal}}\n", "discriminator property"},
+		"referenced part requires": {"          application/json:\n            schema: {allOf: [{$ref: '#/components/schemas/Base'}, {properties: {secret: {type: string, x-darban-visibility: internal}}}]}\n", "", "requires the hidden property"},
+	} {
+		_, report := compile([]registration{{serviceName: "shop", rewrites: "[]", openAPI: contract(test.body, test.components)}}, docsBindings("shop"), nil)
+		if rejection := report.services["shop"].rejection; !strings.Contains(rejection, test.want) {
+			t.Errorf("%s: rejection %q, want %q", name, rejection, test.want)
+		}
+	}
+}
+
+// -check-contract answers as the gateway does: a disabled service's aliases
+// are not denied, and an alias of an unselected operation is refused.
+func TestCheckContractMatchesTheGateway(t *testing.T) {
+	dir := t.TempDir()
+	clean := strings.Replace(shopAliasContract, "      x-darban-aliases: [{path: '/public/secret/{id}'}]\n", "", 1)
+	openAPIPath := writeTestFile(t, dir, "shop.yaml", clean)
+	for name, test := range map[string]struct {
+		shop string
+		want string
+	}{
+		"disabled":   {`{"enabled": false}`, "aliases=0 (disabled: every request gets 503)"},
+		"unselected": {`{"operations": [{"method": "get", "path": "/items/{id}"}]}`, "is refused: bindings.services.shop.operations leaves its operation out"},
+	} {
+		bindingsPath := writeTestFile(t, dir, name+".json", `{"hostname": "api.example.net", "contractAPIGroup": "darban.zyno.io",
+			"authz": "http://authz.zyno.svc.cluster.local:80", "authorization": {"path": "/authz"}, "services": {"shop": `+test.shop+`}}`)
+		bindings, err := loadBindings(bindingsPath, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		err = contractCheck{openAPIPath: openAPIPath, service: "shop", upstream: "http://shop.zyno.svc"}.run(&out, bindings)
+		if got := out.String() + fmt.Sprint(err); !strings.Contains(got, test.want) {
+			t.Errorf("%s: %s", name, got)
 		}
 	}
 }

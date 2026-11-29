@@ -221,9 +221,12 @@ func TestProxiedRequestsReachTheOperationTSFRuns(t *testing.T) {
 					t.Errorf("%s /shop%s was served without the gateway's authorization as %q, but TSF runs %v %v; operations %v", method, path, sent, chosen, found, operations)
 				}
 			case found && chosen.kind == "alias":
+				// The backend runs the aliased operation at the sent path, or the
+				// alias would reach another route through its parameters.
 				counts["alias"]++
-				if sent != method+" "+strings.TrimPrefix(path, "/al") {
-					t.Errorf("%s /shop%s reached the alias's backend as %q; operations %v", method, path, sent, operations)
+				target, reached := tsfSelect(operations, method, strings.TrimPrefix(path, "/al"))
+				if sent != method+" "+strings.TrimPrefix(path, "/al") || !reached || target.kind != "selected" || "/al"+target.path != chosen.path {
+					t.Errorf("%s /shop%s reached the alias's backend as %q, where TSF runs %v %v; operations %v", method, path, sent, target, reached, operations)
 				}
 			default:
 				counts["contract"]++
