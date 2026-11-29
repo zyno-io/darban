@@ -357,6 +357,19 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 		// rewrite can make another one, is backendCORS too. An alias's OPTIONS
 		// operation preflights like its target's, by the target's CORS mode.
 		options := active.match(http.MethodOptions, path, r.URL.Path, legacyPrefix)
+		if options.route != nil && options.route.alias != nil && options.route.alias.derived {
+			// A derived OPTIONS alias stands only for the aliases it follows. A
+			// preflight for another method on the path is decided by that
+			// method's route, as if the derived alias did not exist.
+			target := active.match(requested, path, r.URL.Path, legacyPrefix)
+			if target.route == nil || target.route.alias == nil || target.route.service != options.route.service ||
+				target.route.alias.successor != options.route.alias.successor {
+				if method == http.MethodOptions {
+					match = routeMatch{}
+				}
+				options = routeMatch{}
+			}
+		}
 		if options.route != nil && options.route.alias != nil {
 			owner = active.services[options.route.service]
 		}

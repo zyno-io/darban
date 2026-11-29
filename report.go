@@ -137,8 +137,10 @@ func writeReport(w io.Writer, regs []registration, bindings upstreamBindings) (b
 			}
 			return reportOutcome(key, true, true, table, compiled.services)
 		}
-		for _, from := range slices.SortedFunc(maps.Keys(unit.aliases), compareOperationKeys) {
-			alias := unit.aliases[from]
+		declared := maps.Clone(unit.aliases)
+		maps.Copy(declared, unit.unselectedAliases)
+		for _, from := range slices.SortedFunc(maps.Keys(declared), compareOperationKeys) {
+			alias := declared[from]
 			to := alias.service + ":" + alias.key.path
 			if served, ok := compiled.services[alias.service]; ok {
 				if public, mapped := served.publicPath(alias.key.path); mapped {

@@ -432,6 +432,71 @@ func TestAliasPreflightsLikeItsTarget(t *testing.T) {
 	}
 }
 
+// A derived OPTIONS alias answers preflights only for the alias it follows:
+// a preflight for another method on the path is decided by that method's
+// own route, as without the alias.
+func TestDerivedOptionsOnlyPreflightsItsAlias(t *testing.T) {
+	const shop = `openapi: 3.1.0
+paths:
+  /widgets/one:
+    get:
+      operationId: getWidget
+      security: [{account: []}]
+      responses: {'200': {description: OK}}
+    post:
+      operationId: postWidget
+      security: [{account: []}]
+      responses: {'200': {description: OK}}
+components:
+  securitySchemes:
+    account: {type: http, scheme: bearer}
+`
+	const sales = `openapi: 3.1.0
+paths:
+  /widgets/one:
+    get:
+      operationId: salesWidget
+      security: [{account: []}]
+      responses: {'200': {description: OK}}
+    options:
+      operationId: salesWidgetOptions
+      security: []
+      x-darban-policy: anonymous
+      responses: {'204': {description: OK}}
+components:
+  securitySchemes:
+    account: {type: http, scheme: bearer}
+`
+	regs := []registration{
+		{serviceName: "shop", openAPI: shop, rewrites: `[{from: {method: GET, path: /shop/widgets/one}, to: {serviceName: sales, path: /widgets/one}}]`},
+		{serviceName: "sales", openAPI: sales, rewrites: "[]"},
+	}
+	preflight := func(method string) http.Header {
+		return http.Header{"Origin": {"https://app.example.net"}, "Access-Control-Request-Method": {method}}
+	}
+	for _, test := range []struct {
+		name          string
+		origins       []string
+		shop          serviceBinding
+		code          int
+		sent, allowed string
+	}{
+		{"gateway CORS", []string{"https://app.example.net"}, serviceBinding{}, http.StatusNoContent, "", "POST"},
+		{"shop backendCORS", nil, serviceBinding{BackendCORS: true}, http.StatusTeapot, "shop OPTIONS /widgets/one", ""},
+		{"no origins", nil, serviceBinding{}, http.StatusNotFound, "", ""},
+	} {
+		r := newAliasRig(t, test.origins, test.shop, serviceBinding{BackendCORS: true}, regs...)
+		res := r.do("OPTIONS", api, "/shop/widgets/one", preflight("POST"))
+		if res.Code != test.code || r.sent() != test.sent || res.Header().Get("Access-Control-Allow-Methods") != test.allowed {
+			t.Errorf("%s: POST preflight %d %q %v", test.name, res.Code, r.sent(), res.Header())
+		}
+		// The GET alias's own preflight still reaches its target.
+		if res := r.do("OPTIONS", api, "/shop/widgets/one", preflight("GET")); res.Code != http.StatusTeapot || r.sent() != "sales OPTIONS /widgets/one" {
+			t.Errorf("%s: GET preflight %d %q", test.name, res.Code, r.sent())
+		}
+	}
+}
+
 func TestHiddenPropertiesAreNotPublished(t *testing.T) {
 	const contract = `openapi: 3.1.0
 paths:
@@ -553,6 +618,19 @@ func TestReportListsAliases(t *testing.T) {
 	if !strings.Contains(out.String(), " aliases=9 aliases-deprecated=3 aliases-public=3 aliases-unlisted=6 ") {
 		t.Errorf("summary: %s", out.String())
 	}
+
+	// An alias of an unselected operation is listed, refused like it.
+	bindings := isolationBindings("shop", "sales")
+	shop := bindings.Services["shop"]
+	shop.Operations = []operationSelection{{Method: "get", Path: "/items/{id}"}}
+	bindings.Services["shop"] = shop
+	out.Reset()
+	if _, err := writeReport(&out, []registration{{serviceName: "shop", openAPI: shopAliasContract, rewrites: "[]"}}, bindings); err != nil {
+		t.Fatal(err)
+	}
+	if line := "ALIAS GET /shop/legacy/{tabId} shop -> GET /shop/tabs/{tabId}/receipt (public) documented=no => 404 unselected\n"; !strings.Contains(out.String(), line) {
+		t.Errorf("missing %q in\n%s", line, out.String())
+	}
 }
 
 func TestCheckContract(t *testing.T) {
@@ -572,7 +650,10 @@ func TestCheckContract(t *testing.T) {
 	}
 	raw, _ := json.Marshal(list)
 	contractsPath := writeTestFile(t, dir, "contracts.json", string(raw))
-	openAPIPath := writeTestFile(t, dir, "shop.yaml", shopAliasContract)
+	// The alias of the internal operation is denied, which fails the check.
+	clean := strings.Replace(shopAliasContract, "      x-darban-aliases: [{path: '/public/secret/{id}'}]\n", "", 1)
+	openAPIPath := writeTestFile(t, dir, "shop.yaml", clean)
+	internalPath := writeTestFile(t, dir, "internal.yaml", shopAliasContract)
 	rewritesPath := writeTestFile(t, dir, "rewrites.yaml", shopRewrites)
 
 	var out bytes.Buffer
@@ -596,8 +677,9 @@ func TestCheckContract(t *testing.T) {
 		// The rewrite target is not in the list, so the alias would be denied.
 		"denied alias": {contractCheck{openAPIPath: openAPIPath, service: "shop", rewritesPath: rewritesPath, upstream: "http://shop.zyno.svc"},
 			"no serving contract"},
-		"no upstream":  {contractCheck{openAPIPath: openAPIPath, service: "shop"}, "upstream"},
-		"missing file": {contractCheck{openAPIPath: filepath.Join(dir, "none.yaml"), service: "shop"}, "no such file"},
+		"no upstream":    {contractCheck{openAPIPath: openAPIPath, service: "shop"}, "upstream"},
+		"internal alias": {contractCheck{openAPIPath: internalPath, service: "shop", contractsPath: contractsPath}, "alias GET /shop/public/secret/{id} is denied"},
+		"missing file":   {contractCheck{openAPIPath: filepath.Join(dir, "none.yaml"), service: "shop"}, "no such file"},
 	} {
 		if err := test.check.run(new(bytes.Buffer), bindings); err == nil || !strings.Contains(err.Error(), test.want) {
 			t.Errorf("%s: %v, want %q", name, err, test.want)

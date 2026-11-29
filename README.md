@@ -598,7 +598,9 @@ rewrites:
   operation the service's `operations` leave out is refused like it.
 - Where the target has an `OPTIONS` operation, the alias gets one too, unless
   the owner routes `OPTIONS` on a path of that shape, so a preflight on the
-  alias behaves exactly like one on its target.
+  alias behaves exactly like one on its target. A preflight for another
+  method on the same path is decided by that method's route, as without the
+  alias.
 
 A contract is rejected when an alias has the method and path shape of another
 alias, or of one of the service's operations (`internal` and unselected ones
@@ -614,7 +616,8 @@ the API server drops them.
 
 `GET /metrics` on the admin port lists each alias of the active snapshot under
 `aliases`, with its owner `service`, `method`, public `path` template and
-`hits`, the requests it routed since the pod started.
+`hits`: the requests it matched since the pod started, preflights and
+requests the authorizer refuses included.
 
 ## Kubernetes discovery and status
 

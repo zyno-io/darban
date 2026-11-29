@@ -1342,6 +1342,9 @@ type serviceUnit struct {
 	openAPIDigest [sha256.Size]byte
 	native        map[operationKey]sourceOperation
 	aliases       map[operationKey]aliasTarget
+	// unselectedAliases are the aliases of operations the binding's
+	// operations leave out, refused like them, for the report.
+	unselectedAliases map[operationKey]aliasTarget
 	denied        []operationKey
 	passthrough   []operationKey
 	extras        []compiledOperation
@@ -1484,6 +1487,10 @@ func compileService(reg registration, binding serviceBinding, bindings upstreamB
 	for from, alias := range unit.aliases {
 		if alias.unselected {
 			unit.passthrough = append(unit.passthrough, from)
+			if unit.unselectedAliases == nil {
+				unit.unselectedAliases = make(map[operationKey]aliasTarget)
+			}
+			unit.unselectedAliases[from] = alias
 			delete(unit.aliases, from)
 		}
 	}

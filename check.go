@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -43,10 +45,15 @@ func (c contractCheck) run(w io.Writer, bindings upstreamBindings) error {
 	namespace := ""
 	var others []registration
 	for _, existing := range live {
-		namespace = existing.namespace
 		if existing.serviceName == c.service {
-			reg = existing
+			// A live entry that failed to decode supplies nothing.
+			if existing.invalid == nil {
+				reg = existing
+			}
 			continue
+		}
+		if existing.invalid == nil && namespace == "" {
+			namespace = existing.namespace
 		}
 		others = append(others, existing)
 	}
@@ -88,9 +95,20 @@ func (c contractCheck) run(w io.Writer, bindings upstreamBindings) error {
 		return fmt.Errorf("service %s: %s", c.service, strings.Join(outcome.warnings, "; "))
 	}
 	aliases := 0
+	routed := make(map[operationKey]bool)
 	for _, route := range compiled.routes {
 		if route.alias != nil && route.alias.owner == c.service {
 			aliases++
+			routed[route.key] = true
+		}
+	}
+	// An alias of an internal operation, or into one, is denied without a
+	// warning; the check fails on it too.
+	if unit := report.accepted[c.service]; unit != nil {
+		for _, from := range slices.SortedFunc(maps.Keys(unit.aliases), compareOperationKeys) {
+			if !routed[from] {
+				return fmt.Errorf("service %s: alias %s %s is denied: its source or target is internal", c.service, from.method, from.path)
+			}
 		}
 	}
 	_, err = fmt.Fprintf(w, "contract %s ok: routes=%d documented=%d denied=%d aliases=%d\n",
