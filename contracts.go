@@ -155,7 +155,7 @@ type serviceBinding struct {
 	// ExtraRoutes are paths the service serves that its contract cannot
 	// declare, such as probes, static assets and event streams.
 	ExtraRoutes []extraRoute `json:",omitempty"`
-	// Enabled defaults to true. False serves nothing: the prefix and legacy
+	// Enabled defaults to true. False serves nothing: the prefix and alternate
 	// hosts return 503 and the operations leave the document, while the
 	// contract is still validated and keeps its prefix.
 	Enabled *bool `json:",omitempty"`
@@ -165,10 +165,10 @@ type serviceBinding struct {
 	// Title names the service's tag group in the document; it defaults to
 	// the title-cased service name.
 	Title string `json:",omitempty"`
-	// UpstreamHost replaces the Host header sent upstream. LegacyHosts are
+	// UpstreamHost replaces the Host header sent upstream. AlternateHosts are
 	// hostnames the service used to serve, which reach it without the prefix.
-	UpstreamHost string   `json:",omitempty"`
-	LegacyHosts  []string `json:",omitempty"`
+	UpstreamHost   string   `json:",omitempty"`
+	AlternateHosts []string `json:",omitempty"`
 	// BackendAuth leaves every operation's authorization to the backend.
 	// ForwardRequestHeaders are caller headers such a backend gets although
 	// they name an identity, such as tenant selectors.
@@ -261,9 +261,9 @@ func (b serviceBinding) validate(name string, bindings upstreamBindings, local, 
 	if b.UpstreamHost != "" && !dnsName.MatchString(b.UpstreamHost) {
 		return fmt.Errorf("service %q: invalid upstreamHost %q", name, b.UpstreamHost)
 	}
-	for _, host := range b.LegacyHosts {
+	for _, host := range b.AlternateHosts {
 		if !dnsName.MatchString(host) || host == bindings.Hostname {
-			return fmt.Errorf("service %q: invalid legacy host %q", name, host)
+			return fmt.Errorf("service %q: invalid alternate host %q", name, host)
 		}
 	}
 	if b.LongResponseHeaderTimeout != "" || len(b.LongResponsePaths) > 0 {
@@ -833,13 +833,13 @@ func parseBindings(raw []byte, path string, local, readCA bool) (upstreamBinding
 		if reason, reserved := reservedPrefixes(bindings)[prefix]; reserved {
 			return bindings, fmt.Errorf("service %q: prefix %s collides with %s", name, prefix, reason)
 		}
-		if binding.Mount != "" && len(binding.LegacyHosts) > 0 {
-			return bindings, fmt.Errorf("service %q: legacyHosts need an upstream without a mount", name)
+		if binding.Mount != "" && len(binding.AlternateHosts) > 0 {
+			return bindings, fmt.Errorf("service %q: alternateHosts need an upstream without a mount", name)
 		}
 		prefixes[prefix] = name
-		for _, host := range binding.LegacyHosts {
+		for _, host := range binding.AlternateHosts {
 			if other, exists := hosts[host]; exists {
-				return bindings, fmt.Errorf("legacy host %q belongs to both %q and %q", host, other, name)
+				return bindings, fmt.Errorf("alternate host %q belongs to both %q and %q", host, other, name)
 			}
 			hosts[host] = name
 		}
@@ -2206,7 +2206,7 @@ func compile(regs []registration, bindings upstreamBindings, lastGood map[string
 		}
 		report.services[name] = outcome
 	}
-	// A disabled service's prefix, and so its legacy hosts, return 503.
+	// A disabled service's prefix, and so its alternate hosts, return 503.
 	// A root service's segments do the same.
 	for _, name := range slices.Sorted(maps.Keys(accepted)) {
 		if binding := accepted[name].binding; !binding.enabled() {

@@ -188,7 +188,7 @@ func TestTemplatedAliasesForwardTheirParameters(t *testing.T) {
 }
 
 func TestAliasHeadersAndMetrics(t *testing.T) {
-	r := newAliasRig(t, nil, serviceBinding{LegacyHosts: []string{"shop.example.net"}}, serviceBinding{}, aliasRegs()...)
+	r := newAliasRig(t, nil, serviceBinding{AlternateHosts: []string{"shop.example.net"}}, serviceBinding{}, aliasRegs()...)
 	res := r.do("GET", api, "/shop/public/tabs/a%20b/receipt", nil)
 	if got := res.Header().Get("Deprecation"); got != "true" {
 		t.Errorf("Deprecation %q", got)
@@ -205,7 +205,7 @@ func TestAliasHeadersAndMetrics(t *testing.T) {
 		res.Header().Get("Link") != `</shop/tabs/42/receipt>; rel="successor-version"` {
 		t.Errorf("public alias headers %v", res.Header())
 	}
-	// A cross-service rewrite names the target's public path, and a legacy
+	// A cross-service rewrite names the target's public path, and an alternate
 	// host's link names the canonical hostname.
 	res = r.do("GET", api, "/shop/public/receipts/9", nil)
 	if res.Header().Get("Link") != `</sales/receipts/9>; rel="successor-version"` || res.Header().Get("Deprecation") != "true" {
@@ -213,7 +213,7 @@ func TestAliasHeadersAndMetrics(t *testing.T) {
 	}
 	res = r.do("GET", "shop.example.net", "/legacy/42", nil)
 	if res.Code != http.StatusTeapot || res.Header().Get("Link") != `<https://api.example.net/shop/tabs/42/receipt>; rel="successor-version"` {
-		t.Errorf("legacy host %d %v", res.Code, res.Header())
+		t.Errorf("alternate host %d %v", res.Code, res.Header())
 	}
 	// A canonical operation carries none of them.
 	res = r.do("GET", api, "/shop/tabs/42/receipt", nil)

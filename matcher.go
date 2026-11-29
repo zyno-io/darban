@@ -248,14 +248,14 @@ type routeMatch struct {
 }
 
 // matchRequest matches a request path, as sent (raw, without the query) and
-// decoded, or a legacy host's path below its prefix. Only a canonical path
+// decoded, or a alternate host's path below its prefix. Only a canonical path
 // (see canonicalPath) matches an operation.
-func (t routeTable) matchRequest(method, raw, decoded, legacyPrefix string) routeMatch {
+func (t routeTable) matchRequest(method, raw, decoded, hostPrefix string) routeMatch {
 	if !canonicalPath(raw, decoded) {
 		return routeMatch{}
 	}
-	if legacyPrefix != "" {
-		raw = legacyPrefix + raw
+	if hostPrefix != "" {
+		raw = hostPrefix + raw
 	}
 	rawSegments := strings.Split(strings.TrimPrefix(strings.TrimSuffix(raw, "/"), "/"), "/")
 	segments := make([]string, len(rawSegments))

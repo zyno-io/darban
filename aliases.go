@@ -71,9 +71,9 @@ func (c *aliasCounters) list(active *snapshot) []aliasMetric {
 // announceAlias counts a request an alias routes and sets the headers that
 // point its caller to the canonical path: Deprecation and Sunset when the
 // alias sets them, and a successor-version Link to the canonical public path
-// with the request's parameters. A legacy host's link names the canonical
+// with the request's parameters. A alternate host's link names the canonical
 // hostname, which serves that path.
-func (g *gateway) announceAlias(w http.ResponseWriter, alias *routeAlias, params map[string]string, legacy bool) {
+func (g *gateway) announceAlias(w http.ResponseWriter, alias *routeAlias, params map[string]string, alternateHost bool) {
 	g.aliasHits.add(alias)
 	headers := w.Header()
 	if alias.deprecated {
@@ -83,7 +83,7 @@ func (g *gateway) announceAlias(w http.ResponseWriter, alias *routeAlias, params
 		headers.Set("Sunset", alias.sunset.Format(http.TimeFormat))
 	}
 	successor := publicURLPath(alias.successor, params)
-	if legacy {
+	if alternateHost {
 		successor = "https://" + g.bindings.Hostname + successor
 	}
 	headers.Add("Link", "<"+successor+`>; rel="successor-version"`)

@@ -169,7 +169,7 @@ func TestServiceAuthorizationModel(t *testing.T) {
 }
 
 func TestServiceTransportSettings(t *testing.T) {
-	r := newProxyRig(t, serviceBinding{Prefix: "/shop", UpstreamHost: "shop.internal.example", LegacyHosts: []string{"shop.example.net"}})
+	r := newProxyRig(t, serviceBinding{Prefix: "/shop", UpstreamHost: "shop.internal.example", AlternateHosts: []string{"shop.example.net"}})
 
 	// Within the regular 60s response-header timeout.
 	if res := r.do("GET", "/shop/slow", nil); res.Code != http.StatusTeapot {
@@ -186,13 +186,13 @@ func TestServiceTransportSettings(t *testing.T) {
 	if cookies := res.Result().Cookies(); len(cookies) != 1 || cookies[0].Path != "/shop/items" || cookies[0].Domain != "" {
 		t.Errorf("cookies %v", cookies)
 	}
-	// A legacy host serves the same operations.
+	// A alternate host serves the same operations.
 	req := httptest.NewRequest("GET", "/public/1", nil)
 	req.Host = "shop.example.net"
 	rec := httptest.NewRecorder()
 	r.h.g.serve(r.h.active.Load(), rec, req)
 	if rec.Code != http.StatusTeapot || r.upstream.Host != "shop.example.net" || r.upstream.URL.Path != "/public/1" {
-		t.Errorf("legacy host: %d %v", rec.Code, r.upstream)
+		t.Errorf("alternate host: %d %v", rec.Code, r.upstream)
 	}
 	// HEAD on a GET operation goes upstream as GET.
 	if res := r.do("HEAD", "/shop/public/1", nil); res.Code != http.StatusTeapot || r.upstream.Method != http.MethodGet {

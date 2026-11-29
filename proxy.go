@@ -215,7 +215,7 @@ type serviceRequest struct {
 	identity             identity
 	backendAuthorization bool
 	originAllowed        bool
-	legacy               bool
+	alternateHost        bool
 	clientIP             string
 	// method, when set, replaces the method sent upstream. path is the
 	// decoded upstream path.
@@ -252,7 +252,7 @@ func (g *gateway) reverseProxy(binding serviceBinding, target *url.URL, transpor
 				r.Out.Method = state.method
 			}
 			switch {
-			case state.legacy:
+			case state.alternateHost:
 				r.Out.Host = r.In.Host
 			case binding.UpstreamHost != "":
 				r.Out.Host = binding.UpstreamHost
@@ -290,7 +290,7 @@ func (g *gateway) reverseProxy(binding serviceBinding, target *url.URL, transpor
 					response.Header.Del(name)
 				}
 			}
-			if !state.legacy {
+			if !state.alternateHost {
 				rewriteServiceLocation(response, binding, target)
 				rewriteServiceCookies(response.Header, binding, state.rootSegment)
 			}
@@ -336,7 +336,7 @@ func (g *gateway) serveService(w http.ResponseWriter, r *http.Request, proxy *se
 	}
 	state := serviceRequest{
 		identity: caller, backendAuthorization: backendAuthorization, originAllowed: originAllowed,
-		legacy: r.Host != g.bindings.Hostname, clientIP: g.bindings.ClientIP.clientIP(r),
+		alternateHost: r.Host != g.bindings.Hostname, clientIP: g.bindings.ClientIP.clientIP(r),
 		method: upstreamMethod, path: upstreamPath, rootSegment: rootSegment,
 	}
 	upstream.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), serviceRequestKey{}, state)))
@@ -377,8 +377,8 @@ func rewriteServiceLocation(response *http.Response, binding serviceBinding, tar
 		return
 	}
 	sameService := strings.EqualFold(ref.Host, target.Host) && ref.Scheme == target.Scheme
-	legacyHost := binding.UpstreamHost != "" && strings.EqualFold(ref.Host, binding.UpstreamHost) && ref.Scheme == "https"
-	if !sameService && !legacyHost {
+	viaUpstreamHost := binding.UpstreamHost != "" && strings.EqualFold(ref.Host, binding.UpstreamHost) && ref.Scheme == "https"
+	if !sameService && !viaUpstreamHost {
 		return
 	}
 	public, err := publicFromUpstream(binding, ref.Path)

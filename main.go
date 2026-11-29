@@ -158,10 +158,10 @@ type snapshot struct {
 	// and proxies how its requests go upstream.
 	services map[string]serviceBinding
 	proxies  map[string]*serviceProxy
-	// owners maps each served prefix to its service, and legacyHosts each
-	// legacy host to its service's prefix.
-	owners      map[string]string
-	legacyHosts map[string]string
+	// owners maps each served prefix to its service, and alternateHosts each
+	// alternate host to its service's prefix.
+	owners         map[string]string
+	alternateHosts map[string]string
 	// root is the service with the prefix /.
 	root string
 
@@ -191,8 +191,8 @@ func (s *snapshot) routeTable() routeTable {
 	return s.table
 }
 
-func (s *snapshot) match(method, raw, decoded, legacyPrefix string) routeMatch {
-	return s.routeTable().matchRequest(method, raw, decoded, legacyPrefix)
+func (s *snapshot) match(method, raw, decoded, hostPrefix string) routeMatch {
+	return s.routeTable().matchRequest(method, raw, decoded, hostPrefix)
 }
 
 type routeParamsKey struct{}
@@ -262,16 +262,16 @@ func (g *gateway) build(compiled candidate) *snapshot {
 		specYAML:         compiled.specYAML,
 		specJSON:         compiled.specJSON,
 	}
-	// A legacy host follows its service's prefix, which a contract can set,
+	// A alternate host follows its service's prefix, which a contract can set,
 	// and fails closed with it while the service has no accepted contract.
-	active.legacyHosts = make(map[string]string)
+	active.alternateHosts = make(map[string]string)
 	for name, binding := range g.bindings.Services {
 		prefix := binding.Prefix
 		if prefix == "" {
 			prefix = "/" + name
 		}
-		for _, host := range binding.LegacyHosts {
-			active.legacyHosts[host] = prefix
+		for _, host := range binding.AlternateHosts {
+			active.alternateHosts[host] = prefix
 		}
 	}
 	if active.owners == nil {
@@ -289,8 +289,8 @@ func (g *gateway) build(compiled candidate) *snapshot {
 		if !binding.root() {
 			active.owners[binding.Prefix] = name
 		}
-		for _, host := range binding.LegacyHosts {
-			active.legacyHosts[host] = binding.Prefix
+		for _, host := range binding.AlternateHosts {
+			active.alternateHosts[host] = binding.Prefix
 		}
 	}
 	for _, prefix := range compiled.unserved {
@@ -316,7 +316,7 @@ func (g *gateway) build(compiled candidate) *snapshot {
 }
 
 // serve verifies a request before it routes it. It must match a contract
-// operation or an extra route of the service its prefix (or legacy host)
+// operation or an extra route of the service its prefix (or alternate host)
 // names, by method and path, or it gets 404. A bound service without an
 // accepted contract gets 503.
 func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request) {
@@ -325,14 +325,14 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 		writeStatus(w, http.StatusServiceUnavailable)
 		return
 	}
-	legacyPrefix := ""
+	hostPrefix := ""
 	if r.Host != g.bindings.Hostname {
-		if legacyPrefix = active.legacyHosts[r.Host]; legacyPrefix == "" {
+		if hostPrefix = active.alternateHosts[r.Host]; hostPrefix == "" {
 			writeStatus(w, http.StatusNotFound)
 			return
 		}
 	}
-	if legacyPrefix == "" && path != "" && (path == g.bindings.OpenAPI.YAMLPath || path == g.bindings.OpenAPI.JSONPath) {
+	if hostPrefix == "" && path != "" && (path == g.bindings.OpenAPI.YAMLPath || path == g.bindings.OpenAPI.JSONPath) {
 		g.serveSpec(active, w, r, path == g.bindings.OpenAPI.JSONPath)
 		return
 	}
@@ -347,11 +347,11 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 	// credentials.
 	corsPreflight := r.Method == http.MethodOptions && requested != "" && requested != http.MethodOptions
 	prefix := routePrefix(path)
-	// matchPrefix is what the matcher puts before a legacy host's path.
-	matchPrefix := legacyPrefix
+	// matchPrefix is what the matcher puts before a alternate host's path.
+	matchPrefix := hostPrefix
 	switch {
-	case legacyPrefix == rootPrefix:
-		// A root service's legacy host serves the root service's own first
+	case hostPrefix == rootPrefix:
+		// A root service's alternate host serves the root service's own first
 		// segments. The host names the service, so the first segment is
 		// matched decoded, as it was below a prefix.
 		matchPrefix = ""
@@ -367,8 +367,8 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 			writeStatus(w, http.StatusNotFound)
 			return
 		}
-	case legacyPrefix != "":
-		prefix = legacyPrefix
+	case hostPrefix != "":
+		prefix = hostPrefix
 	case routePrefix(r.URL.Path) != prefix:
 		// The matcher decodes the path, so an encoded prefix such as
 		// /sh%6Fp/x would otherwise reach a service under /shop.
@@ -433,12 +433,12 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 			writeStatus(w, http.StatusNotFound)
 			return
 		}
-		g.announceAlias(w, registered.alias, match.params, legacyPrefix != "")
+		g.announceAlias(w, registered.alias, match.params, hostPrefix != "")
 	}
 	// A cookie without a path for a request to a root service's segment is
 	// scoped to that segment, whichever service serves the path.
 	rootSegment := ""
-	if legacyPrefix == "" && active.root != "" && active.owners[prefix] == active.root {
+	if hostPrefix == "" && active.root != "" && active.owners[prefix] == active.root {
 		rootSegment = prefix
 	}
 	proxy := active.proxies[registered.service]

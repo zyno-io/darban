@@ -283,8 +283,8 @@ func transportSummary(b serviceBinding) string {
 		}
 		return v
 	}
-	return fmt.Sprintf("origin=%s mount=%s upstreamHost=%s legacyHosts=%s longResponse=%s backendAuth=%v backendCORS=%v forwardRequestHeaders=%s debugOrigin=%s enabled=%v",
-		value(b.Origin), value(b.Mount), value(b.UpstreamHost), list(b.LegacyHosts), long, b.BackendAuth, b.BackendCORS,
+	return fmt.Sprintf("origin=%s mount=%s upstreamHost=%s alternateHosts=%s longResponse=%s backendAuth=%v backendCORS=%v forwardRequestHeaders=%s debugOrigin=%s enabled=%v",
+		value(b.Origin), value(b.Mount), value(b.UpstreamHost), list(b.AlternateHosts), long, b.BackendAuth, b.BackendCORS,
 		list(b.ForwardRequestHeaders), value(b.DebugOrigin), b.enabled())
 }
 

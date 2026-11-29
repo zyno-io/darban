@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// rootRig serves suite at the root, with the legacy host suite.example.net,
+// rootRig serves suite at the root, with the alternate host suite.example.net,
 // next to sales at /sales.
 type rootRig struct {
 	h          *skipHarness
@@ -59,7 +59,7 @@ components:
 `
 
 func rootBindings(origins []string, suite, sales serviceBinding) upstreamBindings {
-	suite.Prefix, suite.LegacyHosts = "/", []string{"suite.example.net"}
+	suite.Prefix, suite.AlternateHosts = "/", []string{"suite.example.net"}
 	sales.Prefix = "/sales"
 	return upstreamBindings{
 		Hostname: "api.example.net", BrowserOrigins: origins,
@@ -173,24 +173,24 @@ func TestRootServiceRoutesItsSegments(t *testing.T) {
 	}
 }
 
-func TestRootServiceLegacyHost(t *testing.T) {
+func TestRootServiceAlternateHost(t *testing.T) {
 	r := newRootRig(t, rootBindings(nil, serviceBinding{}, serviceBinding{}), rootRegs()...)
 	const host = "suite.example.net"
 	if res := r.do("GET", host, "/crm/contacts", nil); res.Code != http.StatusTeapot || r.sent() != "suite GET /crm/contacts" ||
 		r.upstream["suite"].Host != host {
-		t.Errorf("legacy host = %d %q", res.Code, r.sent())
+		t.Errorf("alternate host = %d %q", res.Code, r.sent())
 	}
 	// Only the root service's own segments: not another service's prefix,
 	// nor an encoded segment.
 	if res := r.do("GET", host, "/cr%6D/contacts", nil); res.Code != http.StatusTeapot || r.sent() != "suite GET /crm/contacts" {
-		t.Errorf("legacy host encoded segment = %d %q", res.Code, r.sent())
+		t.Errorf("alternate host encoded segment = %d %q", res.Code, r.sent())
 	}
 	for _, path := range []string{"/sales/items", "/%73ales/items", "/suite/crm/contacts", "/crm/unknown", "/unknown"} {
 		if res := r.do("GET", host, path, nil); res.Code != http.StatusNotFound || len(r.upstream) != 0 {
-			t.Errorf("legacy host GET %s = %d %q", path, res.Code, r.sent())
+			t.Errorf("alternate host GET %s = %d %q", path, res.Code, r.sent())
 		}
 	}
-	// Without an accepted contract the root service's legacy host fails
+	// Without an accepted contract the root service's alternate host fails
 	// closed.
 	closed := newRootRig(t, rootBindings(nil, serviceBinding{}, serviceBinding{}), contractFor("sales", "/items", "salesItems"))
 	if res := closed.do("GET", host, "/crm/contacts", nil); res.Code != http.StatusServiceUnavailable {
@@ -284,12 +284,12 @@ func TestRootReviewFixes(t *testing.T) {
 		t.Errorf("cookies %q, want %q", got, want)
 	}
 
-	// The root's legacy host answers 404 for another service's closed prefix.
+	// The root's alternate host answers 404 for another service's closed prefix.
 	bindings := rootBindings(nil, serviceBinding{}, serviceBinding{})
 	bindings.Services["billing"] = serviceBinding{Prefix: "/billing"}
 	closed := newRootRig(t, bindings, rootRegs()...)
 	if res := closed.do("GET", "suite.example.net", "/billing/x", nil); res.Code != http.StatusNotFound {
-		t.Errorf("legacy host /billing/x = %d", res.Code)
+		t.Errorf("alternate host /billing/x = %d", res.Code)
 	}
 	if res := closed.do("GET", api, "/billing/x", nil); res.Code != http.StatusServiceUnavailable {
 		t.Errorf("canonical /billing/x = %d", res.Code)
