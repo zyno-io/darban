@@ -240,12 +240,13 @@ func TestRootSegmentCollisions(t *testing.T) {
 
 	// Two root services are rejected.
 	changed := bindings
+	changed.Authz = "http://authz.fixtures.svc.cluster.local:80"
 	changed.Services = map[string]serviceBinding{"suite": bindings.Services["suite"], "sales": bindings.Services["sales"]}
 	two := changed.Services["sales"]
 	two.Prefix = "/"
 	changed.Services["sales"] = two
-	if _, err := parseBindingsValue(changed); err == nil {
-		t.Error("two roots: bindings accepted")
+	if _, err := parseBindingsValue(changed); err == nil || !strings.Contains(err.Error(), "at most one service may have the prefix /") {
+		t.Errorf("two roots: err = %v", err)
 	}
 }
 

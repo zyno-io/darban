@@ -262,7 +262,7 @@ func (g *gateway) build(compiled candidate) *snapshot {
 		specYAML:         compiled.specYAML,
 		specJSON:         compiled.specJSON,
 	}
-	// A alternate host follows its service's prefix, which a contract can set,
+	// An alternate host follows its service's prefix, which a contract can set,
 	// and fails closed with it while the service has no accepted contract.
 	active.alternateHosts = make(map[string]string)
 	for name, binding := range g.bindings.Services {
@@ -347,7 +347,7 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 	// credentials.
 	corsPreflight := r.Method == http.MethodOptions && requested != "" && requested != http.MethodOptions
 	prefix := routePrefix(path)
-	// matchPrefix is what the matcher puts before a alternate host's path.
+	// matchPrefix is what the matcher puts before an alternate host's path.
 	matchPrefix := hostPrefix
 	switch {
 	case hostPrefix == rootPrefix:

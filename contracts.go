@@ -166,7 +166,7 @@ type serviceBinding struct {
 	// the title-cased service name.
 	Title string `json:",omitempty"`
 	// UpstreamHost replaces the Host header sent upstream. AlternateHosts are
-	// hostnames the service used to serve, which reach it without the prefix.
+	// other hostnames that reach the service without the prefix.
 	UpstreamHost   string   `json:",omitempty"`
 	AlternateHosts []string `json:",omitempty"`
 	// BackendAuth leaves every operation's authorization to the backend.
@@ -822,13 +822,13 @@ func parseBindings(raw []byte, path string, local, readCA bool) (upstreamBinding
 		if prefix == "" {
 			prefix = "/" + name
 		}
-		if other, exists := prefixes[prefix]; exists {
-			return bindings, fmt.Errorf("prefix collision between %q and %q", other, name)
-		}
 		if prefix == rootPrefix {
 			if roots++; roots > 1 {
 				return bindings, errors.New("at most one service may have the prefix /")
 			}
+		}
+		if other, exists := prefixes[prefix]; exists {
+			return bindings, fmt.Errorf("prefix collision between %q and %q", other, name)
 		}
 		if reason, reserved := reservedPrefixes(bindings)[prefix]; reserved {
 			return bindings, fmt.Errorf("service %q: prefix %s collides with %s", name, prefix, reason)
@@ -1983,7 +1983,7 @@ func rootSegments(unit *serviceUnit, bindings upstreamBindings) ([]string, error
 	for _, segment := range sorted {
 		if claim, taken := bindings.claims[segment]; taken {
 			err := fmt.Errorf("path segment %s collides with %s", segment, claim.reason)
-			if claim.service != "" && claim.service != unit.reg.serviceName {
+			if claim.service != "" {
 				return nil, &rootCollisionError{fmt.Errorf("%w; move those routes out of the root contract before that bindings entry claims it", err)}
 			}
 			return nil, err

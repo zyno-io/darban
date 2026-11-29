@@ -216,10 +216,10 @@ func TestAuthorizationEdgeCases(t *testing.T) {
 	if res.Code != http.StatusTeapot || r.authorizer.Header.Get("X-Id") != "selector" || r.upstream.Header.Get("X-Id") != "verified" {
 		t.Errorf("overlapping header: %d authorizer %v upstream %v", res.Code, r.authorizer.Header, r.upstream.Header)
 	}
-	// An encoded internal path on a alternate host is denied.
+	// An encoded internal path on an alternate host is denied.
 	for _, path := range []string{"/items/private", "/items/%70rivate"} {
 		if res := r.do("GET", "shop.example.net", path, http.Header{"Authorization": {"Bearer a"}}); res.Code != http.StatusNotFound || r.upstream != nil {
-			t.Errorf("legacy %s = %d", path, res.Code)
+			t.Errorf("alternate host %s = %d", path, res.Code)
 		}
 	}
 }

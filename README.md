@@ -167,8 +167,8 @@ Startup fails on:
   without one), or more than one with the prefix `/`;
 - a prefix that is the first segment of `openapi.yamlPath`,
   `openapi.jsonPath` or `authorization.path`;
-- a alternate host used twice, or equal to `hostname`, or on a service with a
-  `mount` (a alternate host serves the backend's own paths; a contract whose
+- an alternate host used twice, or equal to `hostname`, or on a service with a
+  `mount` (an alternate host serves the backend's own paths; a contract whose
   upstream has a path is rejected the same way);
 - `forwardRequestHeaders` without `backendAuth`, or naming `Authorization`,
   `Host`, `Forwarded`, a client-address header, `X-Forwarded-*`,
@@ -261,7 +261,7 @@ settings, whichever service owns it.
   matched, not the caller's spelling of it. So `/sdk/m%65` reaches the
   backend as `/sdk/me`, and `/a(1)` as `/a%281%29`. A trailing `/` on the
   request is kept. The query is sent as received.
-- `Host` is `upstreamHost` when set, the alternate hostname on a alternate host,
+- `Host` is `upstreamHost` when set, the alternate hostname on an alternate host,
   and otherwise the origin's host.
 - The response-header timeout is 60 seconds, or `longResponseHeaderTimeout`
   for an upstream path in `longResponsePaths`, where a trailing `/*` matches a
@@ -271,7 +271,7 @@ settings, whichever service owns it.
 - On the canonical hostname, a `Location` header that points at the upstream
   (or at `https://<upstreamHost>`), and a cookie `Path`, are mapped from the
   mount to the prefix. A cookie path outside the mount becomes the prefix, and
-  the cookie's `Domain` is removed. A alternate host keeps the upstream's paths.
+  the cookie's `Domain` is removed. An alternate host keeps the upstream's paths.
 - `X-Original-Method`, `X-Original-URI` and `X-Original-URL` describe the
   public request on a `backendAuth` service.
 - `Forwarded`, every `X-Forwarded-*` header, and the client-address headers
@@ -304,8 +304,8 @@ that serves the path decides: a preflight reaches the backend only when the
 alias's target is `backendCORS`, and the alias's derived `OPTIONS` operation
 (see [Aliases](#aliases)) follows the target's CORS mode.
 
-During a hostname migration, set a service's `alternateHosts` to the exact DNS
-names it previously served. A request on a alternate host is matched as the
+To serve a service on its own hostnames as well, set its `alternateHosts` to
+those exact DNS names. A request on an alternate host is matched as the
 same path under the prefix, with the same verified flow and authorization.
 Darban uses the original URL for authorization and preserves the alternate
 hostname, cookie scope, paths and redirects. The combined OpenAPI stays on the
@@ -669,7 +669,7 @@ rewrites:
   that reaches the target, not a literal sibling such as `/items/admin` for
   `/items/{id}`, an `internal` or unselected operation, or an extra route.
 - Every alias response carries `Link: <canonical path>; rel="successor-version"`:
-  the target's public path with the request's parameters. On a alternate host it
+  the target's public path with the request's parameters. On an alternate host it
   is an absolute URL on the canonical hostname.
 - An alias of an `internal` operation is denied with it, and one of an
   operation the service's `operations` leave out is refused like it.

@@ -63,11 +63,7 @@ func writeReport(w io.Writer, regs []registration, bindings upstreamBindings) (b
 			if unit := report.accepted[name]; unit != nil {
 				segments = unit.segments
 			}
-			prefix := binding.Prefix
-			if prefix == "" {
-				prefix = "/" + name
-			}
-			fmt.Fprintf(w, "  routing: prefix=%s segments=%s\n", prefix, listOrDash(segments))
+			fmt.Fprintf(w, "  routing: prefix=%s segments=%s\n", rootPrefix, listOrDash(segments))
 		}
 		if outcome.rejection != "" {
 			fmt.Fprintf(w, "  rejected: %s\n", oneLine(outcome.rejection))
