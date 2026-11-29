@@ -864,8 +864,8 @@ components:
 		"body":                     {"          application/json:\n            schema: {$ref: '#/components/schemas/Hidden'}\n", "", "hides only a property"},
 		"inline non-property":      {"          application/json:\n            schema: {type: array, items: {type: string, x-darban-visibility: unlisted}}\n", "", "hides only a property"},
 		"discriminator mapping":    {"          application/json:\n            schema: {oneOf: [{$ref: '#/components/schemas/Pet'}], discriminator: {propertyName: kind, mapping: {h: '#/components/schemas/Hidden'}}}\n", "    Pet: {type: object, properties: {kind: {type: string}}}\n", "hides only a property"},
-		"hidden discriminator":     {"          application/json:\n            schema: {$ref: '#/components/schemas/Pet'}\n", "    Pet:\n      type: object\n      discriminator: {propertyName: kind}\n      properties: {kind: {type: string, x-darban-visibility: internal}}\n", "discriminator property"},
-		"referenced part requires": {"          application/json:\n            schema: {allOf: [{$ref: '#/components/schemas/Base'}, {properties: {secret: {type: string, x-darban-visibility: internal}}}]}\n", "", "requires the hidden property"},
+		"hidden discriminator":     {"          application/json:\n            schema: {$ref: '#/components/schemas/Pet'}\n", "    Pet:\n      type: object\n      discriminator: {propertyName: kind}\n      properties: {kind: {type: string, x-darban-visibility: internal}}\n", "refers to the hidden property \"kind\""},
+		"referenced part requires": {"          application/json:\n            schema: {allOf: [{$ref: '#/components/schemas/Base'}, {properties: {secret: {type: string, x-darban-visibility: internal}}}]}\n", "", "a referenced schema refers to the hidden property \"secret\""},
 	} {
 		_, report := compile([]registration{{serviceName: "shop", rewrites: "[]", openAPI: contract(test.body, test.components)}}, docsBindings("shop"), nil)
 		if rejection := report.services["shop"].rejection; !strings.Contains(rejection, test.want) {
@@ -897,6 +897,84 @@ func TestCheckContractMatchesTheGateway(t *testing.T) {
 		err = contractCheck{openAPIPath: openAPIPath, service: "shop", upstream: "http://shop.zyno.svc"}.run(&out, bindings)
 		if got := out.String() + fmt.Sprint(err); !strings.Contains(got, test.want) {
 			t.Errorf("%s: %s", name, got)
+		}
+	}
+}
+
+// Hidden names leave every keyword that names properties, in every subschema
+// of the same object at any depth, and a hidden value never leaves through
+// an example or default.
+func TestHiddenNamesLeaveEveryKeyword(t *testing.T) {
+	contract := func(body, components string) string {
+		return `openapi: 3.1.0
+paths:
+  /items:
+    post:
+      operationId: createItem
+      security: []
+      x-darban-policy: anonymous
+      requestBody:
+        content:
+` + body + `      responses: {'200': {description: OK}}
+components:
+  schemas:
+    Cat:
+      type: object
+      properties:
+        kind: {type: string, x-darban-visibility: internal}
+        secret: {type: string, x-darban-visibility: internal}
+        name: {type: string}
+` + components
+	}
+	compiled, _ := compose(t, docsBindings("shop"), registration{serviceName: "shop", rewrites: "[]", openAPI: contract(`          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                secret: {type: string, x-darban-visibility: unlisted}
+                name: {type: string}
+              required: [secret, name]
+              dependentRequired: {secret: [name], name: [secret]}
+              dependentSchemas: {secret: {required: [name]}}
+              propertyNames: {enum: [secret, name]}
+              oneOf: [{required: [secret]}, {required: [name]}]
+              anyOf: [{required: [secret]}]
+              not: {required: [secret]}
+              if: {required: [secret]}
+              then: {required: [secret]}
+              else: {required: [name]}
+              allOf: [{allOf: [{required: [secret, name]}]}]
+            encoding: {secret: {contentType: text/plain}, name: {contentType: text/plain}}
+          application/x-www-form-urlencoded:
+            schema: {oneOf: [{$ref: '#/components/schemas/Cat'}]}
+            encoding: {kind: {contentType: text/plain}, name: {contentType: text/plain}}
+`, "")})
+	text := string(compiled.specJSON)
+	for _, absent := range []string{`"secret"`, `"kind"`} {
+		if strings.Contains(text, absent) {
+			t.Errorf("%s is published:\n%s", absent, text)
+		}
+	}
+	if !strings.Contains(text, `"dependentRequired":{"name":[]}`) || !strings.Contains(text, `"propertyNames":{"enum":["name"]}`) {
+		t.Errorf("dependentRequired or propertyNames not kept for name:\n%s", text)
+	}
+
+	for name, test := range map[string]struct{ body, components, want string }{
+		"schema example": {"          application/json:\n            schema: {$ref: '#/components/schemas/Box'}\n",
+			"    Box: {type: object, properties: {cat: {$ref: '#/components/schemas/Cat'}}, example: {cat: {secret: s}}}\n", "the example of a schema with hidden properties"},
+		"schema examples": {"          application/json:\n            schema: {type: object, properties: {secret: {type: string, x-darban-visibility: internal}}, examples: [{secret: s}]}\n", "",
+			"the examples of a schema with hidden properties"},
+		"schema default": {"          application/json:\n            schema: {type: object, properties: {secret: {type: string, x-darban-visibility: internal}}, default: {secret: s}}\n", "",
+			"the default of a schema with hidden properties"},
+		"media type example": {"          application/json:\n            schema: {$ref: '#/components/schemas/Cat'}\n            example: {secret: s}\n", "",
+			"an example of a schema with hidden properties"},
+		"discriminator through oneOf": {"          application/json:\n            schema: {oneOf: [{$ref: '#/components/schemas/Cat'}], discriminator: {propertyName: kind}}\n", "",
+			`refers to the hidden property "kind"`},
+		"referenced oneOf part": {"          application/json:\n            schema: {properties: {secret: {type: string, x-darban-visibility: internal}}, oneOf: [{$ref: '#/components/schemas/Needs'}]}\n",
+			"    Needs: {required: [secret]}\n", `a referenced schema refers to the hidden property "secret"`},
+	} {
+		_, report := compile([]registration{{serviceName: "shop", rewrites: "[]", openAPI: contract(test.body, test.components)}}, docsBindings("shop"), nil)
+		if rejection := report.services["shop"].rejection; !strings.Contains(rejection, test.want) {
+			t.Errorf("%s: rejection %q, want %q", name, rejection, test.want)
 		}
 	}
 }

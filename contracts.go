@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -1014,9 +1015,24 @@ func hiddenSchema(value any, source sourceDoc) (bool, error) {
 	return hidden, nil
 }
 
+// sameInstance are the keywords whose subschemas describe the same object as
+// the schema itself, so a property hidden in one is hidden in all of them.
+var sameInstance = []string{"allOf", "oneOf", "anyOf", "not", "if", "then", "else"}
+
+// subschemas returns a keyword's subschemas: a list's, or a single one.
+func subschemas(value any) []any {
+	if list, ok := value.([]any); ok {
+		return list
+	}
+	if value == nil {
+		return nil
+	}
+	return []any{value}
+}
+
 // hiddenNames returns the hidden properties of a schema: its own, those of
-// the schemas it stands for, and those of its allOf parts, which a published
-// object combines.
+// the schemas it stands for, and those of its subschemas that describe the
+// same object (see sameInstance).
 func hiddenNames(value any, source sourceDoc, seen map[string]bool) (map[string]bool, error) {
 	names := make(map[string]bool)
 	for _, schema := range schemaChain(value, source) {
@@ -1030,7 +1046,48 @@ func hiddenNames(value any, source sourceDoc, seen map[string]bool) (map[string]
 				names[name] = true
 			}
 		}
-		parts, _ := schema["allOf"].([]any)
+		for _, keyword := range sameInstance {
+			for _, part := range subschemas(schema[keyword]) {
+				ref, _ := part.(map[string]any)["$ref"].(string)
+				if ref != "" {
+					if seen[ref] {
+						continue
+					}
+					seen[ref] = true
+				}
+				more, err := hiddenNames(part, source, seen)
+				if err != nil {
+					return nil, err
+				}
+				maps.Copy(names, more)
+			}
+		}
+	}
+	return names, nil
+}
+
+// containsHidden reports whether a schema has a hidden property at any
+// depth, so that an example or default of it would publish its value.
+func containsHidden(value any, source sourceDoc, seen map[string]bool) (bool, error) {
+	for _, schema := range schemaChain(value, source) {
+		var parts []any
+		properties, _ := schema["properties"].(map[string]any)
+		for _, property := range properties {
+			hidden, err := hiddenSchema(property, source)
+			if err != nil || hidden {
+				return hidden, err
+			}
+			parts = append(parts, property)
+		}
+		for _, keyword := range []string{"patternProperties", "dependentSchemas", "$defs"} {
+			named, _ := schema[keyword].(map[string]any)
+			for _, part := range named {
+				parts = append(parts, part)
+			}
+		}
+		for _, keyword := range append([]string{"items", "prefixItems", "additionalProperties", "unevaluatedProperties", "contains"}, sameInstance...) {
+			parts = append(parts, subschemas(schema[keyword])...)
+		}
 		for _, part := range parts {
 			ref, _ := part.(map[string]any)["$ref"].(string)
 			if ref != "" {
@@ -1039,30 +1096,168 @@ func hiddenNames(value any, source sourceDoc, seen map[string]bool) (map[string]
 				}
 				seen[ref] = true
 			}
-			more, err := hiddenNames(part, source, seen)
-			if err != nil {
-				return nil, err
+			if hidden, err := containsHidden(part, source, seen); err != nil || hidden {
+				return hidden, err
 			}
-			maps.Copy(names, more)
 		}
 	}
-	return names, nil
+	return false, nil
+}
+
+// hiddenMention returns a hidden name a schema still refers to by name:
+// required, dependentRequired, dependentSchemas, propertyNames.enum or its
+// discriminator's propertyName.
+func hiddenMention(schema map[string]any, names map[string]bool) string {
+	listed := func(value any) string {
+		list, _ := value.([]any)
+		for _, item := range list {
+			if text, ok := item.(string); ok && names[text] {
+				return text
+			}
+		}
+		return ""
+	}
+	if name := listed(schema["required"]); name != "" {
+		return name
+	}
+	for _, keyword := range []string{"dependentRequired", "dependentSchemas"} {
+		named, _ := schema[keyword].(map[string]any)
+		for key, value := range named {
+			if names[key] {
+				return key
+			}
+			if name := listed(value); keyword == "dependentRequired" && name != "" {
+				return name
+			}
+		}
+	}
+	if propertyNames, ok := schema["propertyNames"].(map[string]any); ok {
+		if name := listed(propertyNames["enum"]); name != "" {
+			return name
+		}
+	}
+	if discriminator, ok := schema["discriminator"].(map[string]any); ok {
+		if name, _ := discriminator["propertyName"].(string); names[name] {
+			return name
+		}
+	}
+	return ""
+}
+
+// stripHidden removes hidden names from an imported schema's required,
+// dependentRequired, dependentSchemas and propertyNames.enum.
+func stripHidden(schema map[string]any, names map[string]bool) {
+	unlisted := func(value any) any {
+		list, ok := value.([]any)
+		if !ok {
+			return value
+		}
+		return slices.DeleteFunc(list, func(item any) bool {
+			text, ok := item.(string)
+			return ok && names[text]
+		})
+	}
+	if _, ok := schema["required"]; ok {
+		schema["required"] = unlisted(schema["required"])
+	}
+	for _, keyword := range []string{"dependentRequired", "dependentSchemas"} {
+		named, _ := schema[keyword].(map[string]any)
+		for key := range named {
+			if names[key] {
+				delete(named, key)
+			} else if keyword == "dependentRequired" {
+				named[key] = unlisted(named[key])
+			}
+		}
+	}
+	if propertyNames, ok := schema["propertyNames"].(map[string]any); ok {
+		if _, ok := propertyNames["enum"]; ok {
+			propertyNames["enum"] = unlisted(propertyNames["enum"])
+		}
+	}
+}
+
+// scrubHidden removes the hidden names from an imported schema and from its
+// inline subschemas of the same object, at any depth. A referenced one cannot
+// change for this use alone, so one that still names a hidden property, like
+// a discriminator on one, rejects the contract.
+func scrubHidden(source, imported map[string]any, names map[string]bool, doc sourceDoc, seen map[string]bool) error {
+	if _, reference := source["$ref"]; reference {
+		// The referenced schema removes its own hidden names when it is
+		// imported; only those hidden around it are a problem.
+		ref, _ := source["$ref"].(string)
+		if seen[ref] {
+			return nil
+		}
+		seen[ref] = true
+		chain := schemaChain(source, doc)
+		own, err := hiddenNames(chain[len(chain)-1], doc, make(map[string]bool))
+		if err != nil {
+			return err
+		}
+		outside := make(map[string]bool, len(names))
+		for name := range names {
+			if !own[name] {
+				outside[name] = true
+			}
+		}
+		if len(outside) == 0 {
+			return nil
+		}
+		for _, schema := range chain[1:] {
+			if name := hiddenMention(schema, outside); name != "" {
+				return fmt.Errorf("a referenced schema refers to the hidden property %q", name)
+			}
+		}
+		return scrubHidden(chain[len(chain)-1], nil, outside, doc, seen)
+	}
+	if imported != nil {
+		stripHidden(imported, names)
+	}
+	check := source
+	if imported != nil {
+		check = imported
+	}
+	if name := hiddenMention(check, names); name != "" {
+		return fmt.Errorf("the schema refers to the hidden property %q", name)
+	}
+	for _, keyword := range sameInstance {
+		sourceParts := subschemas(source[keyword])
+		var importedParts []any
+		if imported != nil {
+			importedParts = subschemas(imported[keyword])
+		}
+		for i, part := range sourceParts {
+			sourcePart, _ := part.(map[string]any)
+			var importedPart map[string]any
+			if i < len(importedParts) {
+				importedPart, _ = importedParts[i].(map[string]any)
+			}
+			if sourcePart == nil {
+				continue
+			}
+			if err := scrubHidden(sourcePart, importedPart, names, doc, seen); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // publishHidden removes hidden property names from what refers to them in
-// an imported schema or media type: required, here and in the inline allOf
-// parts, and a media type's encoding. A referenced part that requires one, or
-// a discriminator on one, rejects the contract, since it cannot be changed
-// for this use alone.
+// an imported schema or media type (see scrubHidden), and from a media
+// type's encoding. A schema with a hidden property at any depth cannot carry
+// an example or default, nor can a media type, parameter or header whose
+// schema has one, since those publish the hidden values.
 func publishHidden(source, imported map[string]any, own []string, doc sourceDoc) error {
-	names, err := hiddenNames(source, doc, make(map[string]bool))
-	if err != nil {
-		return err
-	}
-	for _, name := range own {
-		names[name] = true
-	}
 	if schema, ok := source["schema"]; ok {
+		_, example := source["example"]
+		_, examples := source["examples"]
+		if example || examples {
+			if hidden, err := containsHidden(schema, doc, make(map[string]bool)); err != nil || hidden {
+				return cmp.Or(err, errors.New("an example of a schema with hidden properties would publish them"))
+			}
+		}
 		if encoding, ok := imported["encoding"].(map[string]any); ok {
 			hidden, err := hiddenNames(schema, doc, make(map[string]bool))
 			if err != nil {
@@ -1073,42 +1268,24 @@ func publishHidden(source, imported map[string]any, own []string, doc sourceDoc)
 			}
 		}
 	}
+	for _, keyword := range []string{"example", "examples", "default"} {
+		if _, present := source[keyword]; present {
+			if hidden, err := containsHidden(source, doc, make(map[string]bool)); err != nil || hidden {
+				return cmp.Or(err, fmt.Errorf("the %s of a schema with hidden properties would publish them", keyword))
+			}
+		}
+	}
+	names, err := hiddenNames(source, doc, make(map[string]bool))
+	if err != nil {
+		return err
+	}
+	for _, name := range own {
+		names[name] = true
+	}
 	if len(names) == 0 {
 		return nil
 	}
-	filter := func(schema map[string]any) {
-		if required, ok := schema["required"].([]any); ok {
-			schema["required"] = slices.DeleteFunc(required, func(name any) bool {
-				text, ok := name.(string)
-				return ok && names[text]
-			})
-		}
-	}
-	filter(imported)
-	if discriminator, ok := source["discriminator"].(map[string]any); ok {
-		if name, _ := discriminator["propertyName"].(string); names[name] {
-			return fmt.Errorf("discriminator property %q is hidden", name)
-		}
-	}
-	parts, _ := imported["allOf"].([]any)
-	for i, part := range parts {
-		inline, _ := part.(map[string]any)
-		if _, reference := inline["$ref"]; reference {
-			for _, schema := range schemaChain(source["allOf"].([]any)[i], doc) {
-				required, _ := schema["required"].([]any)
-				for _, name := range required {
-					if text, ok := name.(string); ok && names[text] {
-						return fmt.Errorf("a referenced allOf part requires the hidden property %q", text)
-					}
-				}
-			}
-			continue
-		}
-		if inline != nil {
-			filter(inline)
-		}
-	}
-	return nil
+	return scrubHidden(source, imported, names, doc, make(map[string]bool))
 }
 
 // discriminatorObject returns a Discriminator Object: a string propertyName,

@@ -455,9 +455,15 @@ properties:
 - A property is hidden when its own schema has the marker, or a schema it
   stands for through `$ref` chains and single-`$ref` `allOf` wrappers. A
   component referenced only by hidden properties is not imported.
-- Hidden names also leave `required` in the schema's inline `allOf` parts and
-  a media type's `encoding`. A referenced `allOf` part that requires one, or
-  a discriminator whose `propertyName` is hidden, rejects the contract.
+- Hidden names also leave `required`, `dependentRequired` (keys and
+  values), `dependentSchemas` keys and `propertyNames.enum`, in the schema and
+  in its inline `allOf`, `oneOf`, `anyOf`, `not`, `if`, `then` and `else`
+  subschemas at any depth, and a media type's `encoding`. A referenced
+  subschema that still names one, or a discriminator whose `propertyName` is
+  hidden, here or in an alternative, rejects the contract.
+- An `example`, `examples` or `default` on a schema with a hidden property
+  at any depth, or an example of a media type, parameter or header whose
+  schema has one, rejects the contract, since it would publish the value.
 - A hidden marker anywhere a published document would include the schema, as
   `items`, `additionalProperties`, a response body or a discriminator mapping
   target, rejects the contract instead of publishing it. Unlisted operations,
