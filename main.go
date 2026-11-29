@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -160,6 +161,10 @@ type snapshot struct {
 	// legacy host to its service's prefix.
 	owners      map[string]string
 	legacyHosts map[string]string
+	// root is the service with the prefix /, and legacyPrefixes maps each
+	// served service's legacy prefixes to it.
+	root           string
+	legacyPrefixes map[string]string
 	// unserved holds the prefixes of bound services with no accepted
 	// contract, which fail closed.
 	unserved map[string]bool
@@ -246,7 +251,9 @@ func (g *gateway) build(compiled candidate) *snapshot {
 		contractServices: compiled.contractServices,
 		services:         compiled.services,
 		proxies:          make(map[string]*serviceProxy, len(compiled.services)),
-		owners:           make(map[string]string, len(compiled.services)),
+		owners:           maps.Clone(compiled.owners),
+		legacyPrefixes:   make(map[string]string),
+		root:             compiled.root,
 		unserved:         make(map[string]bool, len(compiled.unserved)),
 		denied:           make(map[operationKey]bool, len(compiled.denied)),
 		passthrough:      make(map[operationKey]bool, len(compiled.passthrough)),
@@ -268,9 +275,17 @@ func (g *gateway) build(compiled candidate) *snapshot {
 			active.legacyHosts[host] = prefix
 		}
 	}
+	if active.owners == nil {
+		active.owners = make(map[string]string, len(compiled.services))
+	}
 	for name, binding := range compiled.services {
 		active.proxies[name] = g.newServiceProxy(binding)
-		active.owners[binding.Prefix] = name
+		if !binding.root() {
+			active.owners[binding.Prefix] = name
+		}
+		for _, legacy := range binding.LegacyPrefixes {
+			active.legacyPrefixes[legacy] = name
+		}
 		for _, host := range binding.LegacyHosts {
 			active.legacyHosts[host] = binding.Prefix
 		}
@@ -329,9 +344,28 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 	// credentials.
 	corsPreflight := r.Method == http.MethodOptions && requested != "" && requested != http.MethodOptions
 	prefix := routePrefix(path)
-	if legacyPrefix != "" {
+	// matchPrefix is what the matcher puts before a legacy host's path.
+	matchPrefix := legacyPrefix
+	switch {
+	case legacyPrefix == rootPrefix:
+		// A root service's legacy host serves the root service's own first
+		// segments, matched as they are.
+		matchPrefix = ""
+		if routePrefix(r.URL.Path) != prefix {
+			writeStatus(w, http.StatusNotFound)
+			return
+		}
+		if active.root == "" {
+			writeStatus(w, http.StatusServiceUnavailable)
+			return
+		}
+		if !active.unserved[prefix] && active.owners[prefix] != active.root {
+			writeStatus(w, http.StatusNotFound)
+			return
+		}
+	case legacyPrefix != "":
 		prefix = legacyPrefix
-	} else if routePrefix(r.URL.Path) != prefix {
+	case routePrefix(r.URL.Path) != prefix:
 		// The matcher decodes the path, so an encoded prefix such as
 		// /sh%6Fp/x would otherwise reach a service under /shop.
 		writeStatus(w, http.StatusNotFound)
@@ -343,12 +377,40 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 		writeStatus(w, http.StatusNotFound)
 		return
 	}
+	// A legacy prefix serves the same path under the service's prefix: the
+	// request continues as if it had been sent there, so the authorizer and
+	// the backend see the canonical URL.
+	legacyNamed := ""
+	if service, named := active.legacyPrefixes[prefix]; named && legacyPrefix == "" && !active.unserved[prefix] {
+		binding := active.services[service]
+		rest := path[len(prefix):]
+		if rest == "" || rest == "/" {
+			writeStatus(w, http.StatusNotFound)
+			return
+		}
+		canonical := binding.join(rest)
+		r = r.Clone(r.Context())
+		r.URL.Path = binding.join(r.URL.Path[len(prefix):])
+		if r.URL.RawPath != "" {
+			r.URL.RawPath = binding.join(r.URL.RawPath[len(prefix):])
+		}
+		_, query, hasQuery := strings.Cut(r.RequestURI, "?")
+		r.RequestURI = canonical
+		if hasQuery {
+			r.RequestURI += "?" + query
+		}
+		legacyNamed, path, prefix = prefix, canonical, routePrefix(canonical)
+		if active.owners[prefix] != service {
+			writeStatus(w, http.StatusNotFound)
+			return
+		}
+	}
 	if active.unserved[prefix] {
 		writeStatus(w, http.StatusServiceUnavailable)
 		return
 	}
 	owner := active.services[active.owners[prefix]]
-	match := active.match(method, path, r.URL.Path, legacyPrefix)
+	match := active.match(method, path, r.URL.Path, matchPrefix)
 	backendPreflight := false
 	if corsPreflight {
 		// On a backendCORS owner an OPTIONS operation is served as itself,
@@ -356,12 +418,12 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 		// path it serves, when the service that serves the path, which a
 		// rewrite can make another one, is backendCORS too. An alias's OPTIONS
 		// operation preflights like its target's, by the target's CORS mode.
-		options := active.match(http.MethodOptions, path, r.URL.Path, legacyPrefix)
+		options := active.match(http.MethodOptions, path, r.URL.Path, matchPrefix)
 		if options.route != nil && options.route.alias != nil && options.route.alias.derived {
 			// A derived OPTIONS alias stands only for the aliases it follows. A
 			// preflight for another method on the path is decided by that
 			// method's route, as if the derived alias did not exist.
-			target := active.match(requested, path, r.URL.Path, legacyPrefix)
+			target := active.match(requested, path, r.URL.Path, matchPrefix)
 			if target.route == nil || target.route.alias == nil || target.route.service != options.route.service ||
 				target.route.alias.successor != options.route.alias.successor {
 				if method == http.MethodOptions {
@@ -375,7 +437,7 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 		}
 		if owner.BackendCORS && (options.route != nil || options.denied || options.invalid || options.passthrough) {
 			match, method = options, http.MethodOptions
-		} else if target := active.match(requested, path, r.URL.Path, legacyPrefix); target.route != nil &&
+		} else if target := active.match(requested, path, r.URL.Path, matchPrefix); target.route != nil &&
 			!target.denied && !target.invalid && active.services[target.route.service].BackendCORS {
 			match, method, backendPreflight = target, requested, true
 		}
@@ -396,6 +458,10 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 			return
 		}
 		g.announceAlias(w, registered.alias, match.params, legacyPrefix != "")
+	}
+	if legacyNamed != "" {
+		service := active.legacyPrefixes[legacyNamed]
+		g.announceLegacyPrefix(w, service, active.services[service], legacyNamed, registered, path)
 	}
 	proxy := active.proxies[registered.service]
 	upstreamMethod := ""

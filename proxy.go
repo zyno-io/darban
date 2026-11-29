@@ -361,7 +361,7 @@ func publicFromUpstream(binding serviceBinding, upstream string) (string, error)
 	if !ok || suffix != "" && !strings.HasPrefix(suffix, "/") {
 		return "", errors.New("outside the mount")
 	}
-	return binding.Prefix + suffix, nil
+	return binding.join(suffix), nil
 }
 
 func rewriteServiceLocation(response *http.Response, binding serviceBinding, target *url.URL) {

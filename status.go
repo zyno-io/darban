@@ -30,19 +30,23 @@ type contractRejection struct {
 // count the public operation keys under the service's prefix that the active
 // snapshot routes, documents and denies.
 type contractStatus struct {
-	Service       string             `json:"service"`
-	Serving       string             `json:"serving"`
-	Rejected      bool               `json:"rejected"`
-	Missing       bool               `json:"missing,omitempty"`
-	State         string             `json:"state"`
-	Reason        string             `json:"reason,omitempty"`
-	Enabled       bool               `json:"enabled"`
-	Publish       bool               `json:"publish"`
-	Routes        int                `json:"routes"`
-	Documented    int                `json:"documented"`
-	Denied        int                `json:"denied"`
-	Warnings      []string           `json:"warnings,omitempty"`
-	LastRejection *contractRejection `json:"lastRejection,omitempty"`
+	Service    string   `json:"service"`
+	Serving    string   `json:"serving"`
+	Rejected   bool     `json:"rejected"`
+	Missing    bool     `json:"missing,omitempty"`
+	State      string   `json:"state"`
+	Reason     string   `json:"reason,omitempty"`
+	Enabled    bool     `json:"enabled"`
+	Publish    bool     `json:"publish"`
+	Routes     int      `json:"routes"`
+	Documented int      `json:"documented"`
+	Denied     int      `json:"denied"`
+	Warnings   []string `json:"warnings,omitempty"`
+	// Segments are the first path segments a service with the prefix / owns,
+	// and LegacyPrefixes the prefixes that still reach the service.
+	Segments       []string           `json:"segments,omitempty"`
+	LegacyPrefixes []string           `json:"legacyPrefixes,omitempty"`
+	LastRejection  *contractRejection `json:"lastRejection,omitempty"`
 }
 
 type contractStatusStore struct {
@@ -58,7 +62,7 @@ func (s *contractStatusStore) update(report compileReport, now time.Time) {
 		entry := contractStatus{Service: name, Serving: outcome.serving, Rejected: outcome.rejection != "", Missing: outcome.missing,
 			State: outcome.state, Reason: outcome.reason, Enabled: outcome.enabled, Publish: outcome.publish,
 			Routes: outcome.counts.routes, Documented: outcome.counts.documented, Denied: outcome.counts.denied,
-			Warnings: outcome.warnings}
+			Warnings: outcome.warnings, Segments: outcome.segments, LegacyPrefixes: outcome.legacyPrefixes}
 		previous := s.services[name]
 		entry.LastRejection = previous.LastRejection
 		if entry.Rejected && !(previous.Rejected && previous.LastRejection != nil && previous.LastRejection.Message == outcome.rejection) {

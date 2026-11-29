@@ -58,6 +58,13 @@ func writeReport(w io.Writer, regs []registration, bindings upstreamBindings) (b
 			binding = bindings.Services[name]
 		}
 		fmt.Fprintf(w, "  transport: %s\n", transportSummary(binding))
+		if binding.root() || len(binding.LegacyPrefixes) > 0 {
+			var segments []string
+			if unit := report.accepted[name]; unit != nil {
+				segments = unit.segments
+			}
+			fmt.Fprintf(w, "  routing: prefix=%s segments=%s legacyPrefixes=%s\n", binding.Prefix, listOrDash(segments), listOrDash(binding.LegacyPrefixes))
+		}
 		if outcome.rejection != "" {
 			fmt.Fprintf(w, "  rejected: %s\n", oneLine(outcome.rejection))
 		}
@@ -106,7 +113,7 @@ func writeReport(w io.Writer, regs []registration, bindings upstreamBindings) (b
 				}
 				public := "(outside mount)" + path
 				if suffix, mapped := strings.CutPrefix(path, binding.Mount); mapped && strings.HasPrefix(suffix, "/") {
-					public = binding.Prefix + suffix
+					public = binding.join(suffix)
 				}
 				key := operationKey{strings.ToUpper(method), public}
 				_, documented := document.Paths[public][method]
@@ -268,6 +275,13 @@ func transportSummary(b serviceBinding) string {
 	return fmt.Sprintf("origin=%s mount=%s upstreamHost=%s legacyHosts=%s longResponse=%s backendAuth=%v backendCORS=%v forwardRequestHeaders=%s debugOrigin=%s enabled=%v",
 		value(b.Origin), value(b.Mount), value(b.UpstreamHost), list(b.LegacyHosts), long, b.BackendAuth, b.BackendCORS,
 		list(b.ForwardRequestHeaders), value(b.DebugOrigin), b.enabled())
+}
+
+func listOrDash(values []string) string {
+	if len(values) == 0 {
+		return "-"
+	}
+	return strings.Join(values, ",")
 }
 
 // summaryLabel turns an outcome such as "proxy auth=authz" into a summary
