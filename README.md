@@ -39,8 +39,14 @@ contract:
   `state=missing`, and a disabled service as `state=disabled`;
 - a line per contract operation:
   `METHOD path service visibility documented=yes|no -> outcome`;
-- a line per rewrite and per extra route;
-- a summary of the outcomes.
+- a line per [alias](#aliases):
+  `ALIAS METHOD path service -> METHOD target (flags) documented=yes|no => outcome`,
+  where the flags are `rewrite` for a `spec.rewrites` entry, `derived` for
+  the `OPTIONS` alias that follows its target's, the visibility, `deprecated`
+  and `sunset=<RFC 3339>`;
+- a line per extra route;
+- a summary of the outcomes, with `aliases`, `aliases-public`,
+  `aliases-unlisted` and `aliases-deprecated` counts.
 
 The outcome is `404 internal`, `404 unselected` (left out by the service's
 `operations`), `404 unmatched`, `503 closed` (a bound service without an
@@ -49,6 +55,25 @@ accepted contract), `503 disabled` (a service with `enabled: false`) or
 gateway's authorizer, `none` an anonymous operation or extra route, and
 `backend` a `backendAuth` service. `-print-spec` fails on the same rejections
 and rewrites, but not on a missing contract, which only closes that service.
+
+`-check-contract` checks one service's contract before it is deployed, so a
+bad contract or alias fails in the service's CI instead of leaving the
+gateway on the last good contract:
+
+```bash
+darban -check-contract openapi.yaml -service sales -bindings bindings.json \
+  [-contracts contracts.json] [-rewrites rewrites.yaml] [-upstream URL] [-prefix /sales]
+```
+
+It compiles the OpenAPI as the service's contract the way the live gateway
+does, authorizer check included, against the bindings. With `-contracts`, the
+other contracts in the list are established, as their last good versions, and
+collisions with them count, and the service's own entry there supplies its
+`spec.upstream`, `spec.prefix`, `spec.rewrites` and `spec.defaultVisibility`.
+`-rewrites` (a YAML or JSON list), `-upstream` and `-prefix` replace those.
+It prints `contract <service> ok: ...` with the counts and exits `0`, or
+prints the reason and exits `1` when the contract would be rejected or one of
+its aliases would be denied. It does not read `upstreamTLS.caFile`.
 
 ## Services
 
@@ -209,7 +234,7 @@ served only while its service has an accepted contract.
 ### Transport
 
 Each service has one proxy, used for its own operations, its extra routes,
-the rewrites that target it and its debug origin. A rewrite goes to its
+the aliases that target it and its debug origin. An alias goes to its
 target's upstream path through the target's proxy, with the target's
 settings, whichever service owns it.
 
@@ -256,9 +281,10 @@ preflight, an `OPTIONS` request whose `Access-Control-Request-Method` names
 another method, then reaches the backend without authorization, since it
 carries no credentials, whether or not `browserOrigins` is set. It must be for
 a path and method the service serves, and a contract `OPTIONS` operation on
-the path is served as itself, with its own policy. For a rewrite, the service
+the path is served as itself, with its own policy. For an alias, the service
 that serves the path decides: a preflight reaches the backend only when the
-rewrite's target is `backendCORS`.
+alias's target is `backendCORS`, and the alias's derived `OPTIONS` operation
+(see [Aliases](#aliases)) follows the target's CORS mode.
 
 During a hostname migration, set a service's `legacyHosts` to the exact DNS
 names it previously served. A request on a legacy host is matched as the
@@ -303,8 +329,8 @@ prefix. For example, `mount: /inventory` and `prefix: /catalog` publish
 version segments.
 
 The composed OpenAPI preserves upstream `operationId` values and rejects
-duplicates among published operations. A rewrite keeps the ID of the
-original route when it has one.
+duplicates among published operations. A public alias keeps the ID of the
+operation it replaces when it has one, and otherwise has none.
 
 A schema's `discriminator` is imported with it. Each `mapping` value, a
 `#/components/schemas/X` reference or a bare `X`, imports `X` and is renamed
@@ -410,6 +436,28 @@ An operation tag overrides `GatewayContract.spec.defaultVisibility` or the
 local contract entry's `defaultVisibility`. The service setting overrides
 `defaultVisibility` in the proxy bindings, which defaults to `public`.
 
+### Hidden properties
+
+A schema property marked `x-darban-visibility: unlisted` or `internal` is
+left out of the combined OpenAPI, and out of its schema's `required`:
+
+```yaml
+properties:
+  name: {type: string}
+  tenantSecret: {type: string, x-darban-visibility: internal}
+  legacy: {$ref: '#/components/schemas/Legacy'} # Legacy is marked unlisted
+```
+
+- A property is hidden when its own schema has the marker, or when it is a
+  plain `$ref` to a component schema that has it. A component referenced only
+  by hidden properties is not imported.
+- It applies to operations' inline schemas and to the components they
+  import, at any depth.
+- The marker is removed everywhere in the document, `public` included. Any
+  value but `public`, `unlisted` or `internal` rejects the contract.
+- It is publication only: Darban does not validate bodies, so routing and
+  what the backend receives are unchanged.
+
 ### Authorization and debug routing
 
 Set `authz` to the authorizer's private origin and `authorization` to how
@@ -440,9 +488,9 @@ Darban talks to it:
 
 Use `security` to state the credential policy on each operation. To allow
 anonymous requests, set `security: []` and `x-darban-policy: anonymous`.
-Rewrites use the destination's policy and schema. An internal source or
-destination suppresses the alias. An unlisted source or destination keeps it
-out of the document.
+Aliases use the destination's policy and schema. An internal source or
+destination suppresses the alias. An unlisted alias, source or destination
+keeps it out of the document.
 
 To enable an alternate backend, configure the service's `debugOrigin` and
 `debug.requestHeader`, `debug.requiredHeader`, and `debug.requiredValue` in the
@@ -500,6 +548,73 @@ a long or multi-line one is a YAML complex key (`? key`).
   }
 }
 ```
+
+## Aliases
+
+An alias serves an operation at another public path, such as the old path of
+a route that moved. It is matched like an operation, with the same guards
+(only canonical paths, no encoded prefix, no `.`, `..`, `/` or `\` in a
+parameter), and goes to its target's upstream path with the parameters
+filled in by name, with the target's policy and transport.
+
+Declare one on the operation in the service's own OpenAPI:
+
+```yaml
+paths:
+  /receipts/{tabId}:
+    get:
+      x-darban-aliases:
+        - path: /public/sales/tabs/{tabId}/receipt
+          deprecated: true
+          sunset: 2027-06-30T00:00:00Z
+        - {path: '/tabs/{tabId}/receipt', visibility: public}
+```
+
+Each entry aliases that operation, in the same service, at the prefix
+followed by `path`. The extension is never published. A move to another
+service is a `spec.rewrites` entry of the service whose prefix the alias is
+under, with the same fields:
+
+```yaml
+rewrites:
+  - from: {method: GET, path: '/shop/public/receipts/{tabId}'}
+    to: {serviceName: sales, path: '/receipts/{tabId}'}
+    deprecated: true
+```
+
+- `path` (and `from.path`, which includes the prefix, and `to.path`, the
+  target's upstream path) is an [operation path](#operation-paths). The alias
+  and its target use the same parameter names, and the same method: `to`
+  names an operation of the target exactly.
+- `visibility` is `unlisted` (the default), which routes the alias but never
+  documents it, or `public`, which also documents it as a copy of its target.
+  An unlisted target, or an owner with `publish: false`, keeps it out too.
+- `deprecated: true` adds `Deprecation: true` to its responses, and `sunset`,
+  an RFC 3339 timestamp or HTTP-date, adds `Sunset` as an HTTP-date.
+- Every alias response carries `Link: <canonical path>; rel="successor-version"`:
+  the target's public path with the request's parameters. On a legacy host it
+  is an absolute URL on the canonical hostname.
+- An alias of an `internal` operation is denied with it, and one of an
+  operation the service's `operations` leave out is refused like it.
+- Where the target has an `OPTIONS` operation, the alias gets one too, unless
+  the owner routes `OPTIONS` on a path of that shape, so a preflight on the
+  alias behaves exactly like one on its target.
+
+A contract is rejected when an alias has the method and path shape of another
+alias, or of one of the service's operations (`internal` and unselected ones
+included) or extra routes, when its parameter names differ from its
+target's, and on any unknown key or invalid value. A `spec.rewrites` entry at
+exactly the path of one of the owner's own operations replaces it, as
+rewrites always have. A rewrite whose target is not served is denied with a
+warning (see [Contract isolation](#contract-isolation)).
+
+`spec.rewrites` fields are part of the CRD schema: install the CRD from this
+repository before a contract uses `visibility`, `deprecated` or `sunset`, or
+the API server drops them.
+
+`GET /metrics` on the admin port lists each alias of the active snapshot under
+`aliases`, with its owner `service`, `method`, public `path` template and
+`hits`, the requests it routed since the pod started.
 
 ## Kubernetes discovery and status
 
@@ -677,7 +792,7 @@ block the others once the gateway is running.
   when it sets `spec.upstream`. Without an upstream or a bindings origin it is
   rejected, logged, and reported in `/status`.
 - If a service's contract fails to compile (invalid OpenAPI or visibility,
-  missing credential policy, bad rewrites, unreadable `GatewayContract`), Darban
+  missing credential policy, bad rewrites or aliases, unreadable `GatewayContract`), Darban
   keeps that service's last good compiled contract. The other services update
   normally. Only a bad **update** keeps the last good unit in memory; deleting
   the contract removes it.
@@ -726,6 +841,7 @@ contract is bad is not served on the new pods (`503` with a bindings entry,
 nothing to Kubernetes.
 
 Darban has no Prometheus registry, so the rejections appear in `/status` only.
+`GET /metrics` reports request, CPU and [alias](#aliases) counts as JSON.
 
 ### Status
 

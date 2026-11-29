@@ -1,0 +1,606 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"sigs.k8s.io/yaml"
+)
+
+// aliasRig serves shop and sales, each with its own upstream, and records
+// what each upstream and the authorizer receive.
+type aliasRig struct {
+	t          *testing.T
+	h          *skipHarness
+	upstream   map[string]*http.Request
+	authorized bool
+}
+
+func newAliasRig(t *testing.T, browserOrigins []string, shop, sales serviceBinding, regs ...registration) *aliasRig {
+	t.Helper()
+	r := &aliasRig{t: t, upstream: map[string]*http.Request{}}
+	backend := func(name string) string {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+			r.upstream[name] = q.Clone(q.Context())
+			w.WriteHeader(http.StatusTeapot)
+		}))
+		t.Cleanup(server.Close)
+		return server.URL
+	}
+	authz := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		r.authorized = true
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(authz.Close)
+	shop.Prefix, shop.Origin = "/shop", backend("shop")
+	sales.Prefix, sales.Origin = "/sales", backend("sales")
+	bindings := upstreamBindings{
+		Hostname: "api.example.net", Authz: authz.URL, BrowserOrigins: browserOrigins,
+		Authorization: authorizationConfig{Path: "/authz"},
+		OpenAPI:       openAPIConfig{YAMLPath: "/openapi.yaml"},
+		Services:      map[string]serviceBinding{"shop": shop, "sales": sales},
+	}
+	validateServices(t, bindings)
+	r.h = newSkipHarness(t, bindings)
+	r.h.apply(regs...)
+	for name, status := range r.h.status() {
+		if status.Rejected {
+			t.Fatalf("%s rejected: %+v", name, status.LastRejection)
+		}
+	}
+	return r
+}
+
+func (r *aliasRig) do(method, host, target string, headers http.Header) *httptest.ResponseRecorder {
+	clear(r.upstream)
+	r.authorized = false
+	req := httptest.NewRequest(method, target, nil)
+	req.Host = host
+	req.Header.Set("Authorization", "Bearer caller")
+	for name, values := range headers {
+		req.Header[name] = values
+	}
+	res := httptest.NewRecorder()
+	r.h.g.serve(r.h.active.Load(), res, req)
+	return res
+}
+
+// sent returns the one upstream request, as service, method and path.
+func (r *aliasRig) sent() string {
+	if len(r.upstream) != 1 {
+		return ""
+	}
+	for name, req := range r.upstream {
+		return name + " " + req.Method + " " + req.URL.Path
+	}
+	return ""
+}
+
+const shopAliasContract = `openapi: 3.1.0
+paths:
+  /tabs/{tabId}/receipt:
+    get:
+      operationId: getReceipt
+      security: [{account: []}]
+      x-darban-aliases:
+        - path: /public/tabs/{tabId}/receipt
+          deprecated: true
+          sunset: 2027-01-01T00:00:00Z
+        - {path: '/legacy/{tabId}', visibility: public}
+      responses: {'200': {description: OK}}
+  /items/{id}:
+    get:
+      operationId: getItem
+      security: []
+      x-darban-policy: anonymous
+      responses: {'200': {description: OK}}
+    options:
+      operationId: itemOptions
+      security: []
+      x-darban-policy: anonymous
+      responses: {'204': {description: OK}}
+    post:
+      operationId: postItem
+      security: [{account: []}]
+      x-darban-aliases: [{path: '/public/items/{id}'}]
+      responses: {'200': {description: OK}}
+  /secret/{id}:
+    get:
+      x-darban-visibility: internal
+      x-darban-aliases: [{path: '/public/secret/{id}'}]
+components:
+  securitySchemes:
+    account: {type: http, scheme: bearer}
+`
+
+const salesAliasContract = `openapi: 3.1.0
+paths:
+  /receipts/{tabId}:
+    get:
+      operationId: salesReceipt
+      security: [{account: []}]
+      responses: {'200': {description: OK}}
+    options:
+      operationId: salesReceiptOptions
+      security: []
+      x-darban-policy: anonymous
+      responses: {'204': {description: OK}}
+components:
+  securitySchemes:
+    account: {type: http, scheme: bearer}
+`
+
+// shopRewrites moves a shop path to sales and aliases a shop item path.
+const shopRewrites = `[
+  {from: {method: GET, path: '/shop/public/receipts/{tabId}'}, to: {serviceName: sales, path: '/receipts/{tabId}'}, deprecated: true},
+  {from: {method: GET, path: '/shop/old/items/{id}'}, to: {serviceName: shop, path: '/items/{id}'}, visibility: public, sunset: 'Fri, 01 Jan 2027 00:00:00 GMT'}
+]`
+
+func aliasRegs() []registration {
+	return []registration{
+		{serviceName: "shop", openAPI: shopAliasContract, rewrites: shopRewrites},
+		{serviceName: "sales", openAPI: salesAliasContract, rewrites: "[]"},
+	}
+}
+
+func TestTemplatedAliasesForwardTheirParameters(t *testing.T) {
+	r := newAliasRig(t, nil, serviceBinding{}, serviceBinding{}, aliasRegs()...)
+	for _, test := range []struct {
+		method, path, sent string
+		authorized         bool
+	}{
+		{"GET", "/shop/public/tabs/t%201/receipt", "shop GET /tabs/t 1/receipt", true},
+		{"GET", "/shop/legacy/42", "shop GET /tabs/42/receipt", true},
+		{"POST", "/shop/public/items/7", "shop POST /items/7", true},
+		{"GET", "/shop/old/items/7/", "shop GET /items/7/", false},
+		{"GET", "/shop/public/receipts/99", "sales GET /receipts/99", true},
+		// HEAD follows GET, as for operations.
+		{"HEAD", "/shop/legacy/42", "shop GET /tabs/42/receipt", true},
+	} {
+		res := r.do(test.method, api, test.path, nil)
+		if res.Code != http.StatusTeapot || r.sent() != test.sent || r.authorized != test.authorized {
+			t.Errorf("%s %s = %d %q authorized=%v, want %q authorized=%v", test.method, test.path, res.Code, r.sent(), r.authorized, test.sent, test.authorized)
+		}
+	}
+	// The alias of an internal operation is denied like it, and the guards
+	// apply to aliases: non-canonical paths, encoded separators in a
+	// parameter and an encoded prefix return 404.
+	for _, path := range []string{
+		"/shop/public/secret/1", "/shop/secret/1",
+		"/shop/legacy/./42", "/shop/legacy//42", "/shop/legacy/a%2Fb", "/shop/legacy/%2e%2e",
+		"/sh%6Fp/legacy/42", "/shop/legacy/42/x", "/shop/public/tabs/1",
+	} {
+		if res := r.do("GET", api, path, nil); res.Code != http.StatusNotFound || len(r.upstream) != 0 {
+			t.Errorf("GET %s = %d, upstream %q", path, res.Code, r.sent())
+		}
+	}
+	// Only the alias's own method is routed.
+	if res := r.do("DELETE", api, "/shop/legacy/42", nil); res.Code != http.StatusNotFound {
+		t.Errorf("DELETE alias = %d", res.Code)
+	}
+}
+
+func TestAliasHeadersAndMetrics(t *testing.T) {
+	r := newAliasRig(t, nil, serviceBinding{LegacyHosts: []string{"shop.example.net"}}, serviceBinding{}, aliasRegs()...)
+	res := r.do("GET", api, "/shop/public/tabs/a%20b/receipt", nil)
+	if got := res.Header().Get("Deprecation"); got != "true" {
+		t.Errorf("Deprecation %q", got)
+	}
+	if got := res.Header().Get("Sunset"); got != "Fri, 01 Jan 2027 00:00:00 GMT" {
+		t.Errorf("Sunset %q", got)
+	}
+	if got := res.Header().Get("Link"); got != `</shop/tabs/a%20b/receipt>; rel="successor-version"` {
+		t.Errorf("Link %q", got)
+	}
+	// A public alias that is not deprecated still names its successor.
+	res = r.do("GET", api, "/shop/legacy/42", nil)
+	if res.Header().Get("Deprecation") != "" || res.Header().Get("Sunset") != "" ||
+		res.Header().Get("Link") != `</shop/tabs/42/receipt>; rel="successor-version"` {
+		t.Errorf("public alias headers %v", res.Header())
+	}
+	// A cross-service rewrite names the target's public path, and a legacy
+	// host's link names the canonical hostname.
+	res = r.do("GET", api, "/shop/public/receipts/9", nil)
+	if res.Header().Get("Link") != `</sales/receipts/9>; rel="successor-version"` || res.Header().Get("Deprecation") != "true" {
+		t.Errorf("rewrite headers %v", res.Header())
+	}
+	res = r.do("GET", "shop.example.net", "/legacy/42", nil)
+	if res.Code != http.StatusTeapot || res.Header().Get("Link") != `<https://api.example.net/shop/tabs/42/receipt>; rel="successor-version"` {
+		t.Errorf("legacy host %d %v", res.Code, res.Header())
+	}
+	// A canonical operation carries none of them.
+	res = r.do("GET", api, "/shop/tabs/42/receipt", nil)
+	if res.Header().Get("Link") != "" || res.Header().Get("Deprecation") != "" {
+		t.Errorf("canonical headers %v", res.Header())
+	}
+
+	hits := map[string]uint64{}
+	for _, metric := range r.h.g.aliasHits.list(r.h.active.Load()) {
+		hits[metric.Service+" "+metric.Method+" "+metric.Path] = metric.Hits
+	}
+	want := map[string]uint64{
+		"shop GET /shop/public/tabs/{tabId}/receipt": 1,
+		"shop GET /shop/legacy/{tabId}":              2,
+		"shop GET /shop/public/receipts/{tabId}":     1,
+		"shop GET /shop/old/items/{id}":              0,
+		"shop OPTIONS /shop/old/items/{id}":          0,
+		"shop OPTIONS /shop/public/receipts/{tabId}": 0,
+		"shop POST /shop/public/items/{id}":          0,
+		"shop OPTIONS /shop/public/items/{id}":       0,
+	}
+	if !equalMaps(hits, want) {
+		t.Errorf("hits %v, want %v", hits, want)
+	}
+	// The counts survive a new snapshot, and /metrics lists them.
+	r.h.rec.gateway = r.h.g.withBindings(r.h.g.bindings, "next", r.h.g.bindingsLoadedAt)
+	r.h.apply(aliasRegs()...)
+	body, _ := json.Marshal(metrics{Aliases: r.h.rec.gateway.aliasHits.list(r.h.active.Load())})
+	if !strings.Contains(string(body), `{"service":"shop","method":"GET","path":"/shop/legacy/{tabId}","hits":2}`) {
+		t.Errorf("metrics %s", body)
+	}
+}
+
+func equalMaps[V comparable](a, b map[string]V) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for key, value := range a {
+		if other, ok := b[key]; !ok || other != value {
+			return false
+		}
+	}
+	return true
+}
+
+func TestUnlistedAliasesStayOutOfTheDocument(t *testing.T) {
+	bindings := isolationBindings("shop", "sales")
+	compiled, err := compileStrict(aliasRegs(), bindings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	documented := documentedPaths(t, compiled)
+	for _, path := range []string{"GET /shop/legacy/{tabId}", "GET /shop/old/items/{id}", "OPTIONS /shop/old/items/{id}", "GET /shop/tabs/{tabId}/receipt"} {
+		if !slices.Contains(documented, path) {
+			t.Errorf("%s is not documented: %v", path, documented)
+		}
+	}
+	for _, path := range []string{"GET /shop/public/tabs/{tabId}/receipt", "POST /shop/public/items/{id}", "GET /shop/public/receipts/{tabId}", "OPTIONS /shop/public/receipts/{tabId}", "GET /shop/public/secret/{id}"} {
+		if slices.Contains(documented, path) {
+			t.Errorf("unlisted %s is documented", path)
+		}
+	}
+	// A public alias has no operationId of its own, and the extension is
+	// never published.
+	var document struct {
+		Paths map[string]map[string]map[string]any `json:"paths"`
+	}
+	if err := yaml.Unmarshal(compiled.specYAML, &document); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := document.Paths["/shop/legacy/{tabId}"]["get"]["operationId"]; ok {
+		t.Error("an alias published the target's operationId")
+	}
+	if id := document.Paths["/shop/tabs/{tabId}/receipt"]["get"]["operationId"]; id != "getReceipt" {
+		t.Errorf("canonical operationId %v", id)
+	}
+	if strings.Contains(string(compiled.specYAML), aliasesExtension) {
+		t.Error("x-darban-aliases was published")
+	}
+	// Routing does not depend on visibility.
+	var routed []string
+	for _, route := range compiled.routes {
+		routed = append(routed, route.key.method+" "+route.key.path)
+	}
+	for _, path := range []string{"GET /shop/public/tabs/{tabId}/receipt", "POST /shop/public/items/{id}", "OPTIONS /shop/public/items/{id}",
+		"GET /shop/public/receipts/{tabId}", "OPTIONS /shop/public/receipts/{tabId}", "GET /shop/legacy/{tabId}"} {
+		if !slices.Contains(routed, path) {
+			t.Errorf("%s is not routed: %v", path, routed)
+		}
+	}
+	if slices.Contains(routed, "OPTIONS /shop/legacy/{tabId}") {
+		t.Error("an alias whose target has no OPTIONS operation got one")
+	}
+}
+
+func TestAliasValidation(t *testing.T) {
+	bindings := isolationBindings("shop", "sales")
+	operation := func(path, extra string) string {
+		return "  " + path + ":\n    get:\n      operationId: op" + strings.NewReplacer("/", "", "{", "", "}", "").Replace(path) +
+			"\n      security: []\n      x-darban-policy: anonymous\n" + extra + "      responses: {'200': {description: OK}}\n"
+	}
+	contract := func(extra string, more ...string) string {
+		return "openapi: 3.1.0\npaths:\n" + operation("/items/{id}", extra) + strings.Join(more, "")
+	}
+	for name, test := range map[string]struct{ openAPI, rewrites, want string }{
+		"parameter names":          {contract("      x-darban-aliases: [{path: '/old/{itemId}'}]\n"), "[]", "parameter names"},
+		"missing parameter":        {contract("      x-darban-aliases: [{path: '/old/x'}]\n"), "[]", "parameter names"},
+		"in-segment template":      {contract("      x-darban-aliases: [{path: '/old/x{id}'}]\n"), "[]", "operation path"},
+		"dot segment":              {contract("      x-darban-aliases: [{path: '/old/../{id}'}]\n"), "[]", "operation path"},
+		"unknown key":              {contract("      x-darban-aliases: [{path: '/old/{id}', hidden: true}]\n"), "[]", "unknown field"},
+		"not a list":               {contract("      x-darban-aliases: {path: '/old/{id}'}\n"), "[]", "must be a list"},
+		"internal visibility":      {contract("      x-darban-aliases: [{path: '/old/{id}', visibility: internal}]\n"), "[]", "public or unlisted"},
+		"bad sunset":               {contract("      x-darban-aliases: [{path: '/old/{id}', sunset: tomorrow}]\n"), "[]", "HTTP-date"},
+		"wrong deprecated type":    {contract("      x-darban-aliases: [{path: '/old/{id}', deprecated: 'yes'}]\n"), "[]", "deprecated"},
+		"same shape as operation":  {contract("      x-darban-aliases: [{path: '/other/{id}'}]\n", operation("/other/{y}", "")), "[]", "same path shape"},
+		"same path as operation":   {contract("      x-darban-aliases: [{path: '/other/{id}'}]\n", operation("/other/{id}", "")), "[]", "same path shape"},
+		"same shape as alias":      {contract("      x-darban-aliases: [{path: '/old/{id}'}]\n"), `[{from: {method: GET, path: '/shop/old/{x}'}, to: {serviceName: sales, path: '/items/{x}'}}]`, "same path shape"},
+		"same shape twice":         {contract("      x-darban-aliases: [{path: '/old/{id}'}, {path: '/old/{id}'}]\n"), "[]", "duplicate alias"},
+		"same shape as extra":      {contract("      x-darban-aliases: [{path: '/health/{id}'}]\n"), "[]", "same path shape"},
+		"rewrite parameter names":  {contract(""), `[{from: {method: GET, path: '/shop/old/{x}'}, to: {serviceName: shop, path: '/items/{id}'}}]`, "same parameter names"},
+		"rewrite visibility":       {contract(""), `[{from: {method: GET, path: '/shop/old/{id}'}, to: {serviceName: shop, path: '/items/{id}'}, visibility: internal}]`, "public or unlisted"},
+		"rewrite sunset":           {contract(""), `[{from: {method: GET, path: '/shop/old/{id}'}, to: {serviceName: shop, path: '/items/{id}'}, sunset: '2027-13-01'}]`, "HTTP-date"},
+		"rewrite unknown key":      {contract(""), `[{from: {method: GET, path: '/shop/old/{id}'}, to: {serviceName: shop, path: '/items/{id}'}, hidden: true}]`, "rewrites list"},
+		"rewrite method":           {contract(""), `[{from: {method: get, path: '/shop/old/{id}'}, to: {serviceName: shop, path: '/items/{id}'}}]`, "method must be"},
+		"rewrite outside prefix":   {contract(""), `[{from: {method: GET, path: '/sales/old/{id}'}, to: {serviceName: shop, path: '/items/{id}'}}]`, "outside"},
+		"rewrite shape of another": {contract(""), `[{from: {method: GET, path: '/shop/items/{x}'}, to: {serviceName: sales, path: '/items/{x}'}}]`, "same path shape"},
+	} {
+		shop := bindings.Services["shop"]
+		shop.ExtraRoutes = []extraRoute{{Method: "GET", Path: "/health/{x}", Auth: extraAuthNone}}
+		bindings.Services["shop"] = shop
+		_, report := compile([]registration{{serviceName: "shop", openAPI: test.openAPI, rewrites: test.rewrites}}, bindings, nil)
+		if rejection := report.services["shop"].rejection; !strings.Contains(rejection, test.want) || rejection == "" {
+			t.Errorf("%s: rejection %q, want %q", name, rejection, test.want)
+		}
+	}
+	// A rewrite at exactly the path of its own operation replaces it, and an
+	// HTTP-date or a YAML timestamp is a valid sunset.
+	for _, rewrites := range []string{
+		`[{from: {method: GET, path: '/shop/items/{id}'}, to: {serviceName: sales, path: '/items/{id}'}, sunset: 2027-01-01T00:00:00Z}]`,
+		`[{from: {method: GET, path: '/shop/items/{id}'}, to: {serviceName: sales, path: '/items/{id}'}, sunset: 'Fri, 01 Jan 2027 00:00:00 GMT'}]`,
+	} {
+		regs := []registration{{serviceName: "shop", openAPI: contract(""), rewrites: rewrites}, contractFor("sales", "/items/{id}", "salesItem")}
+		compiled, report := compile(regs, bindings, nil)
+		if rejection := report.services["shop"].rejection; rejection != "" || len(report.services["shop"].warnings) != 0 {
+			t.Fatalf("override rejected: %q %v", rejection, report.services["shop"].warnings)
+		}
+		index := slices.IndexFunc(compiled.routes, func(c compiledOperation) bool { return c.key.path == "/shop/items/{id}" })
+		if index < 0 || compiled.routes[index].service != "sales" || compiled.routes[index].alias.sunset.Format(http.TimeFormat) != "Fri, 01 Jan 2027 00:00:00 GMT" {
+			t.Fatalf("override routes %+v", compiled.routes)
+		}
+	}
+}
+
+func TestAliasesOfUnselectedOperationsAreRefused(t *testing.T) {
+	bindings := isolationBindings("shop")
+	shop := bindings.Services["shop"]
+	shop.Operations = []operationSelection{{Method: "get", Path: "/items/{id}"}}
+	bindings.Services["shop"] = shop
+	contract := "openapi: 3.1.0\npaths:\n" + anonymousOperation("get", "/items/{id}", "getItem") +
+		"  /other/{id}:\n    get:\n      operationId: other\n      security: []\n      x-darban-policy: anonymous\n" +
+		"      x-darban-aliases: [{path: '/old/{id}'}]\n      responses: {'200': {description: OK}}\n"
+	compiled, err := compileStrict([]registration{{serviceName: "shop", openAPI: contract, rewrites: "[]"}}, bindings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(compiled.passthrough, operationKey{"GET", "/shop/old/{id}"}) {
+		t.Errorf("unselected alias not refused: %v %v", compiled.passthrough, routePaths(compiled))
+	}
+}
+
+func TestAliasPreflightsLikeItsTarget(t *testing.T) {
+	preflight := http.Header{"Origin": {"https://app.example.net"}, "Access-Control-Request-Method": {"GET"}}
+	for _, test := range []struct {
+		name          string
+		origins       []string
+		shop, sales   serviceBinding
+		alias, target string
+		code          int
+		sent, allowed string
+	}{
+		// Gateway CORS: the gateway answers for a protected target.
+		{"gateway shop", []string{"https://app.example.net"}, serviceBinding{}, serviceBinding{},
+			"/shop/legacy/1", "/shop/tabs/1/receipt", http.StatusNoContent, "", "GET"},
+		{"gateway sales", []string{"https://app.example.net"}, serviceBinding{}, serviceBinding{},
+			"/shop/public/receipts/1", "/sales/receipts/1", http.StatusNoContent, "", "GET"},
+		// Without browserOrigins an OPTIONS operation is served as itself;
+		// the derived OPTIONS alias reaches the target's.
+		{"options sales", nil, serviceBinding{}, serviceBinding{},
+			"/shop/public/receipts/1", "/sales/receipts/1", http.StatusTeapot, "sales OPTIONS /receipts/1", ""},
+		{"no options", nil, serviceBinding{}, serviceBinding{},
+			"/shop/legacy/1", "/shop/tabs/1/receipt", http.StatusNotFound, "", ""},
+		// backendCORS on the target: its backend answers, at the target path.
+		{"backendCORS sales", []string{"https://app.example.net"}, serviceBinding{}, serviceBinding{BackendCORS: true},
+			"/shop/public/receipts/1", "/sales/receipts/1", http.StatusTeapot, "sales OPTIONS /receipts/1", ""},
+		{"backendCORS shop", nil, serviceBinding{BackendCORS: true}, serviceBinding{},
+			"/shop/legacy/1", "/shop/tabs/1/receipt", http.StatusTeapot, "shop OPTIONS /tabs/1/receipt", ""},
+		// backendCORS on the owner only: the target's mode applies.
+		{"owner backendCORS", []string{"https://app.example.net"}, serviceBinding{BackendCORS: true}, serviceBinding{},
+			"/shop/public/receipts/1", "/sales/receipts/1", http.StatusNoContent, "", "GET"},
+	} {
+		r := newAliasRig(t, test.origins, test.shop, test.sales, aliasRegs()...)
+		got := r.do("OPTIONS", api, test.alias, preflight)
+		sent := r.sent()
+		if got.Code != test.code || sent != test.sent || got.Header().Get("Access-Control-Allow-Methods") != test.allowed {
+			t.Errorf("%s: alias preflight %d %q %v", test.name, got.Code, sent, got.Header())
+		}
+		// Exactly like the target, which the alias forwards to.
+		want := r.do("OPTIONS", api, test.target, preflight)
+		for _, header := range []string{"Access-Control-Allow-Origin", "Access-Control-Allow-Methods", "Access-Control-Allow-Credentials"} {
+			if want.Header().Get(header) != got.Header().Get(header) {
+				t.Errorf("%s: %s %q, target %q", test.name, header, got.Header().Get(header), want.Header().Get(header))
+			}
+		}
+		if want.Code != got.Code || r.sent() != sent {
+			t.Errorf("%s: target preflight %d %q, alias %d %q", test.name, want.Code, r.sent(), got.Code, sent)
+		}
+	}
+}
+
+func TestHiddenPropertiesAreNotPublished(t *testing.T) {
+	const contract = `openapi: 3.1.0
+paths:
+  /items:
+    post:
+      operationId: createItem
+      security: []
+      x-darban-policy: anonymous
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, secret, internalRef]
+              properties:
+                name: {type: string, x-darban-visibility: public}
+                secret: {type: string, x-darban-visibility: internal}
+                internalRef: {$ref: '#/components/schemas/Internal'}
+                nested:
+                  type: object
+                  required: [deep, kept]
+                  properties:
+                    deep: {type: string, x-darban-visibility: unlisted}
+                    kept: {type: string}
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Item'}
+components:
+  schemas:
+    Item:
+      type: object
+      required: [id, token]
+      x-darban-visibility: public
+      properties:
+        id: {type: string}
+        token: {type: string, x-darban-visibility: unlisted}
+        internal: {$ref: '#/components/schemas/Internal'}
+        properties: {type: string, description: a property named properties}
+    Internal:
+      type: object
+      x-darban-visibility: internal
+      properties:
+        x: {type: string}
+`
+	compiled, _ := compose(t, docsBindings("shop"), registration{serviceName: "shop", rewrites: "[]", openAPI: contract})
+	text := string(compiled.specJSON)
+	for _, absent := range []string{visibilityExtension, `"secret"`, `"token"`, `"deep"`, `"internalRef"`, `"shop.Internal"`, `"internal"`} {
+		if strings.Contains(text, absent) {
+			t.Errorf("%s is published:\n%s", absent, text)
+		}
+	}
+	var published struct {
+		Paths map[string]map[string]struct {
+			RequestBody struct {
+				Content map[string]struct {
+					Schema map[string]any `json:"schema"`
+				} `json:"content"`
+			} `json:"requestBody"`
+		} `json:"paths"`
+		Components struct {
+			Schemas map[string]map[string]any `json:"schemas"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(compiled.specJSON, &published); err != nil {
+		t.Fatal(err)
+	}
+	schema := published.Paths["/shop/items"]["post"].RequestBody.Content["application/json"].Schema
+	if required := schema["required"]; !jsonEqual(required, []any{"name"}) {
+		t.Errorf("required %v", required)
+	}
+	if keys := mapKeys(schema["properties"].(map[string]any)); !sameElements(keys, []string{"name", "nested"}) {
+		t.Errorf("properties %v", keys)
+	}
+	nested := schema["properties"].(map[string]any)["nested"].(map[string]any)
+	if !jsonEqual(nested["required"], []any{"kept"}) || !sameElements(mapKeys(nested["properties"].(map[string]any)), []string{"kept"}) {
+		t.Errorf("nested %v", nested)
+	}
+	if _, imported := published.Components.Schemas["shop.Internal"]; imported {
+		t.Error("a schema only hidden properties reference was imported")
+	}
+	item := published.Components.Schemas["shop.Item"]
+	if !jsonEqual(item["required"], []any{"id"}) || !sameElements(mapKeys(item["properties"].(map[string]any)), []string{"id", "properties"}) {
+		t.Errorf("Item %v", item)
+	}
+
+	// An invalid marker is rejected, as on operations.
+	bad := strings.Replace(contract, "x-darban-visibility: unlisted}", "x-darban-visibility: secret}", 1)
+	if _, report := compile([]registration{{serviceName: "shop", rewrites: "[]", openAPI: bad}}, docsBindings("shop"), nil); !strings.Contains(report.services["shop"].rejection, visibilityExtension) {
+		t.Errorf("invalid marker: %q", report.services["shop"].rejection)
+	}
+}
+
+func jsonEqual(a, b any) bool {
+	x, _ := json.Marshal(a)
+	y, _ := json.Marshal(b)
+	return bytes.Equal(x, y)
+}
+
+func TestReportListsAliases(t *testing.T) {
+	var out bytes.Buffer
+	ok, err := writeReport(&out, aliasRegs(), isolationBindings("shop", "sales"))
+	if err != nil || !ok {
+		t.Fatalf("ok=%v err=%v\n%s", ok, err, out.String())
+	}
+	for _, line := range []string{
+		"ALIAS GET /shop/legacy/{tabId} shop -> GET /shop/tabs/{tabId}/receipt (public) documented=yes => proxy auth=authz",
+		"ALIAS GET /shop/public/tabs/{tabId}/receipt shop -> GET /shop/tabs/{tabId}/receipt (unlisted, deprecated, sunset=2027-01-01T00:00:00Z) documented=no => proxy auth=authz",
+		"ALIAS GET /shop/public/receipts/{tabId} shop -> GET /sales/receipts/{tabId} (rewrite, unlisted, deprecated) documented=no => proxy auth=authz",
+		"ALIAS OPTIONS /shop/public/receipts/{tabId} shop -> OPTIONS /sales/receipts/{tabId} (rewrite, derived, unlisted, deprecated) documented=no => proxy auth=none",
+		"ALIAS GET /shop/public/secret/{id} shop -> GET /shop/secret/{id} (unlisted) documented=no => 404 internal",
+	} {
+		if !strings.Contains(out.String(), line+"\n") {
+			t.Errorf("missing %q in\n%s", line, out.String())
+		}
+	}
+	if !strings.Contains(out.String(), " aliases=9 aliases-deprecated=3 aliases-public=3 aliases-unlisted=6 ") {
+		t.Errorf("summary: %s", out.String())
+	}
+}
+
+func TestCheckContract(t *testing.T) {
+	dir := t.TempDir()
+	bindingsPath := writeTestFile(t, dir, "bindings.json", `{"hostname": "api.example.net", "contractAPIGroup": "darban.zyno.io",
+		"authz": "http://authz.zyno.svc.cluster.local:80", "authorization": {"path": "/authz"}}`)
+	bindings, err := loadBindings(bindingsPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := map[string]any{"items": []any{
+		gzipContract(t, "sales", "http://sales.zyno.svc.cluster.local", salesAliasContract),
+		gzipContract(t, "shop", "http://shop.zyno.svc.cluster.local", strings.ReplaceAll(shopAliasContract, "x-darban-aliases", "x-other")),
+	}}
+	for _, item := range list["items"].([]any) {
+		item.(map[string]any)["metadata"].(map[string]any)["namespace"] = "zyno"
+	}
+	raw, _ := json.Marshal(list)
+	contractsPath := writeTestFile(t, dir, "contracts.json", string(raw))
+	openAPIPath := writeTestFile(t, dir, "shop.yaml", shopAliasContract)
+	rewritesPath := writeTestFile(t, dir, "rewrites.yaml", shopRewrites)
+
+	var out bytes.Buffer
+	check := contractCheck{openAPIPath: openAPIPath, service: "shop", contractsPath: contractsPath, rewritesPath: rewritesPath}
+	if err := check.run(&out, bindings); err != nil || !strings.HasPrefix(out.String(), "contract shop ok: ") || !strings.Contains(out.String(), "aliases=8") {
+		t.Fatalf("check: %v %s", err, out.String())
+	}
+	// A new service names its upstream.
+	check = contractCheck{openAPIPath: openAPIPath, service: "shop", upstream: "http://shop.zyno.svc"}
+	if err := check.run(new(bytes.Buffer), bindings); err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	for name, test := range map[string]struct {
+		check contractCheck
+		want  string
+	}{
+		"bad alias": {contractCheck{openAPIPath: writeTestFile(t, dir, "bad.yaml", strings.Replace(shopAliasContract, "/legacy/{tabId}", "/legacy/{id}", 1)),
+			service: "shop", contractsPath: contractsPath}, "parameter names"},
+		"collision with the live sales prefix": {contractCheck{openAPIPath: openAPIPath, service: "shop", contractsPath: contractsPath, prefix: "/sales"},
+			"prefix /sales"},
+		// The rewrite target is not in the list, so the alias would be denied.
+		"denied alias": {contractCheck{openAPIPath: openAPIPath, service: "shop", rewritesPath: rewritesPath, upstream: "http://shop.zyno.svc"},
+			"no serving contract"},
+		"no upstream":  {contractCheck{openAPIPath: openAPIPath, service: "shop"}, "upstream"},
+		"missing file": {contractCheck{openAPIPath: filepath.Join(dir, "none.yaml"), service: "shop"}, "no such file"},
+	} {
+		if err := test.check.run(new(bytes.Buffer), bindings); err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("%s: %v, want %q", name, err, test.want)
+		}
+	}
+}

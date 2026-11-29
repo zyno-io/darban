@@ -42,6 +42,9 @@ type registration struct {
 	local     bool
 }
 
+// rewriteRule is a spec.rewrites entry: an alias, under the owner's prefix,
+// of an operation of any service with the same method. Both paths are
+// operation paths with the same parameter names.
 type rewriteRule struct {
 	From struct {
 		Method string `json:"method"`
@@ -51,6 +54,85 @@ type rewriteRule struct {
 		ServiceName string `json:"serviceName"`
 		Path        string `json:"path"`
 	} `json:"to"`
+	Visibility string `json:"visibility,omitempty"`
+	Deprecated bool   `json:"deprecated,omitempty"`
+	Sunset     string `json:"sunset,omitempty"`
+}
+
+// operationAlias is an x-darban-aliases entry: an alias of the operation, in
+// its own service, at the prefix followed by path.
+type operationAlias struct {
+	Path       string `json:"path"`
+	Visibility string `json:"visibility,omitempty"`
+	Deprecated bool   `json:"deprecated,omitempty"`
+	Sunset     string `json:"sunset,omitempty"`
+}
+
+const aliasesExtension = "x-darban-aliases"
+
+// aliasOptions say how an alias is published and what its responses announce.
+type aliasOptions struct {
+	// visibility is public or unlisted.
+	visibility operationVisibility
+	deprecated bool
+	// sunset is zero when unset.
+	sunset time.Time
+}
+
+// parseAliasOptions validates an alias's visibility (unlisted by default) and
+// its sunset, an RFC 3339 timestamp or an HTTP-date.
+func parseAliasOptions(visibility string, deprecated bool, sunset string) (aliasOptions, error) {
+	options := aliasOptions{visibility: visibilityUnlisted, deprecated: deprecated}
+	switch operationVisibility(visibility) {
+	case "", visibilityUnlisted:
+	case visibilityPublic:
+		options.visibility = visibilityPublic
+	default:
+		return options, fmt.Errorf("alias visibility must be public or unlisted, not %q", visibility)
+	}
+	if sunset != "" {
+		when, err := time.Parse(time.RFC3339, sunset)
+		if err != nil {
+			if when, err = http.ParseTime(sunset); err != nil {
+				return options, fmt.Errorf("alias sunset %q must be an RFC 3339 timestamp or an HTTP-date", sunset)
+			}
+		}
+		options.sunset = when.UTC().Truncate(time.Second)
+	}
+	return options, nil
+}
+
+// templateParameters returns the sorted parameter names of an operation path.
+func templateParameters(path string) []string {
+	var names []string
+	for _, segment := range strings.Split(path, "/") {
+		if parameterSegment(segment) {
+			names = append(names, strings.Trim(segment, "{}"))
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// readAliases reads an operation's x-darban-aliases: a list of objects with a
+// path and optional visibility, deprecated and sunset, and nothing else.
+func readAliases(op map[string]any) ([]operationAlias, error) {
+	value, exists := op[aliasesExtension]
+	if !exists {
+		return nil, nil
+	}
+	if _, isList := value.([]any); !isList {
+		return nil, fmt.Errorf("%s must be a list", aliasesExtension)
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	var aliases []operationAlias
+	if err := decodeJSON(raw, aliasesExtension, &aliases); err != nil {
+		return nil, err
+	}
+	return aliases, nil
 }
 
 // serviceBinding is a service's settings. A discovered contract supplies the
@@ -498,6 +580,8 @@ type sourceOperation struct {
 	doc          map[string]any
 	requirements securityRequirements
 	source       *sourceDoc
+	// alias is set when the operation is published at an alias.
+	alias *routeAlias
 }
 
 type compiledOperation struct {
@@ -507,6 +591,8 @@ type compiledOperation struct {
 	path string
 	// protected reports that the gateway authorizes the operation.
 	protected bool
+	// alias is set for a route that is an alias.
+	alias *routeAlias
 }
 
 // serviceCounts is what the assembled snapshot does with one service's
@@ -745,6 +831,8 @@ func importValue(value any, names bool, service string, source sourceDoc, out ma
 	switch item := value.(type) {
 	case map[string]any:
 		copy := make(map[string]any, len(item))
+		// hidden lists the properties dropped from the document.
+		var hidden []string
 		for _, key := range slices.Sorted(maps.Keys(item)) {
 			val := item[key]
 			if names {
@@ -756,6 +844,39 @@ func importValue(value any, names bool, service string, source sourceDoc, out ma
 				continue
 			}
 			switch key {
+			case visibilityExtension:
+				// The marker decides publication; it is never published.
+				if text, ok := val.(string); !ok || !operationVisibility(text).valid() {
+					return nil, fmt.Errorf("%s must be public, unlisted, or internal", visibilityExtension)
+				}
+				continue
+			case "properties":
+				properties, isMap := val.(map[string]any)
+				if !isMap {
+					expanded, err := importValue(val, false, service, source, out)
+					if err != nil {
+						return nil, err
+					}
+					copy[key] = expanded
+					continue
+				}
+				visible := make(map[string]any, len(properties))
+				for _, name := range slices.Sorted(maps.Keys(properties)) {
+					drop, err := hiddenSchema(properties[name], source)
+					if err != nil {
+						return nil, fmt.Errorf("property %q: %w", name, err)
+					}
+					if drop {
+						hidden = append(hidden, name)
+					} else {
+						visible[name] = properties[name]
+					}
+				}
+				expanded, err := importValue(visible, true, service, source, out)
+				if err != nil {
+					return nil, err
+				}
+				copy[key] = expanded
 			case "$ref":
 				ref, _ := val.(string)
 				parts := strings.Split(ref, "/")
@@ -801,6 +922,12 @@ func importValue(value any, names bool, service string, source sourceDoc, out ma
 				copy[key] = expanded
 			}
 		}
+		if required, ok := copy["required"].([]any); ok && len(hidden) > 0 {
+			copy["required"] = slices.DeleteFunc(required, func(name any) bool {
+				text, ok := name.(string)
+				return ok && slices.Contains(hidden, text)
+			})
+		}
 		if !names {
 			// A discriminator without a full mapping infers each oneOf or anyOf
 			// schema's name. Map them, since importing renames them.
@@ -833,6 +960,30 @@ func importValue(value any, names bool, service string, source sourceDoc, out ma
 	default:
 		return value, nil
 	}
+}
+
+// hiddenSchema reports whether a property's schema is marked
+// x-darban-visibility unlisted or internal, itself or, for a plain reference,
+// the component schema it references. Such a property is not published.
+func hiddenSchema(value any, source sourceDoc) (bool, error) {
+	schema, _ := value.(map[string]any)
+	marker, marked := schema[visibilityExtension]
+	if !marked {
+		ref, _ := schema["$ref"].(string)
+		name, found := strings.CutPrefix(ref, "#/components/schemas/")
+		if !found {
+			return false, nil
+		}
+		component, _ := source.Components["schemas"][name].(map[string]any)
+		if marker, marked = component[visibilityExtension]; !marked {
+			return false, nil
+		}
+	}
+	text, ok := marker.(string)
+	if !ok || !operationVisibility(text).valid() {
+		return false, fmt.Errorf("%s must be public, unlisted, or internal", visibilityExtension)
+	}
+	return operationVisibility(text) != visibilityPublic, nil
 }
 
 // discriminatorObject returns a Discriminator Object: a string propertyName,
@@ -1003,7 +1154,9 @@ func parseOpenAPI(openAPI string) (sourceDoc, error) {
 // key: the routable ones in native, the internal ones in denied, and in
 // passthrough those the binding's operations leave unselected, so a selected
 // template cannot capture their paths.
-func readOperations(service string, source sourceDoc, binding serviceBinding, fallback operationVisibility, bindings upstreamBindings, native map[operationKey]sourceOperation, denied, passthrough *[]operationKey) error {
+//
+// aliases collects each operation's x-darban-aliases, under the prefix.
+func readOperations(service string, source sourceDoc, binding serviceBinding, fallback operationVisibility, bindings upstreamBindings, native map[operationKey]sourceOperation, aliases map[operationKey]aliasTarget, denied, passthrough *[]operationKey) error {
 	selected := make(map[operationKey]bool, len(binding.Operations))
 	for _, operation := range binding.Operations {
 		key := operationKey{operation.Method, operation.Path}
@@ -1049,6 +1202,27 @@ func readOperations(service string, source sourceDoc, binding serviceBinding, fa
 					return fmt.Errorf("%s %s and %s %s have the same path shape", key, other, key, path)
 				}
 				shapes[shape] = path
+			}
+			declared, err := readAliases(op)
+			if err != nil {
+				return fmt.Errorf("%s %s: %w", key, path, err)
+			}
+			if len(declared) > 0 && !mapped {
+				return fmt.Errorf("%s %s: %s needs an operation path under the mount", key, path, aliasesExtension)
+			}
+			for _, alias := range declared {
+				if !templatePath(alias.Path) || !slices.Equal(templateParameters(alias.Path), templateParameters(path)) {
+					return fmt.Errorf("%s %s: alias path %q must be an operation path with the operation's parameter names", key, path, alias.Path)
+				}
+				options, err := parseAliasOptions(alias.Visibility, alias.Deprecated, alias.Sunset)
+				if err != nil {
+					return fmt.Errorf("%s %s: %w", key, path, err)
+				}
+				from := operationKey{strings.ToUpper(key), binding.Prefix + alias.Path}
+				if _, exists := aliases[from]; exists {
+					return fmt.Errorf("duplicate alias %s %s", from.method, from.path)
+				}
+				aliases[from] = aliasTarget{key: operationKey{strings.ToUpper(key), path}, service: service, aliasOptions: options, unselected: excluded}
 			}
 			if excluded {
 				// Like an internal operation, an unselected one counts as written,
@@ -1097,7 +1271,7 @@ func readOperations(service string, source sourceDoc, binding serviceBinding, fa
 			}
 			for field, val := range op {
 				switch field {
-				case "servers", "security", "operationId", visibilityExtension, policyExtension:
+				case "servers", "security", "operationId", visibilityExtension, policyExtension, aliasesExtension:
 				default:
 					if !slices.ContainsFunc(bindings.OpenAPI.OmitOperationExtensionPrefixes, func(prefix string) bool {
 						return strings.HasPrefix(field, prefix)
@@ -1130,12 +1304,30 @@ func readOperations(service string, source sourceDoc, binding serviceBinding, fa
 	return nil
 }
 
-// aliasTarget is a rewrite destination. key.path is the target's upstream
-// path; assemble maps it to a public path with the binding the target is
-// actually served with.
+// aliasTarget is an alias destination, from spec.rewrites (rewrite) or from
+// an operation's x-darban-aliases. key.path is the target's upstream path;
+// assemble maps it to a public path with the binding the target is actually
+// served with.
 type aliasTarget struct {
 	key     operationKey
 	service string
+	aliasOptions
+	rewrite bool
+	// unselected marks an alias of an operation the binding's operations
+	// leave out. It is refused like that operation.
+	unselected bool
+}
+
+// routeAlias describes a routed alias: its owner's service and its public
+// template, the canonical public template it stands for, and what its
+// responses announce. derived marks the OPTIONS alias that follows an alias
+// whose target has an OPTIONS operation.
+type routeAlias struct {
+	owner     string
+	key       operationKey
+	successor string
+	aliasOptions
+	rewrite, derived bool
 }
 
 // serviceUnit is one service's contract after per-service validation. It is
@@ -1243,7 +1435,7 @@ func compileService(reg registration, binding serviceBinding, bindings upstreamB
 		native:        make(map[operationKey]sourceOperation),
 		aliases:       make(map[operationKey]aliasTarget),
 	}
-	if err := readOperations(reg.serviceName, source, binding, fallback, bindings, unit.native, &unit.denied, &unit.passthrough); err != nil {
+	if err := readOperations(reg.serviceName, source, binding, fallback, bindings, unit.native, unit.aliases, &unit.denied, &unit.passthrough); err != nil {
 		return nil, err
 	}
 	if !binding.published() {
@@ -1260,23 +1452,89 @@ func compileService(reg registration, binding serviceBinding, bindings upstreamB
 		if subtree {
 			public, base = public+"/*", base+"/*"
 		}
-		unit.extras = append(unit.extras, compiledOperation{operationKey{extra.Method, public}, reg.serviceName, base, extra.Auth == extraAuthGateway})
+		unit.extras = append(unit.extras, compiledOperation{operationKey{extra.Method, public}, reg.serviceName, base, extra.Auth == extraAuthGateway, nil})
 	}
 	for _, rule := range rules {
 		from := operationKey{rule.From.Method, rule.From.Path}
 		// A rewrite into a service that is not served, or not known at all, is
 		// denied when the units are assembled. Rejecting it here would let one
 		// service's contract deletion take another service offline.
-		if !serviceName.MatchString(rule.To.ServiceName) || !literalPath.MatchString(rule.To.Path) || !strings.HasPrefix(from.path, binding.Prefix+"/") ||
-			!literalPath.MatchString(from.path) {
+		if !serviceName.MatchString(rule.To.ServiceName) || !templatePath(rule.To.Path) || !strings.HasPrefix(from.path, binding.Prefix+"/") ||
+			!templatePath(from.path) {
 			return nil, errors.New("rewrite outside its registered service bindings")
 		}
-		if _, exists := unit.aliases[from]; exists {
-			return nil, fmt.Errorf("duplicate rewrite for %s %s", from.method, from.path)
+		if !slices.Contains(rewriteMethods, from.method) {
+			return nil, fmt.Errorf("rewrite %s %s: method must be one of %s", from.method, from.path, strings.Join(rewriteMethods, ", "))
 		}
-		unit.aliases[from] = aliasTarget{operationKey{from.method, rule.To.Path}, rule.To.ServiceName}
+		if !slices.Equal(templateParameters(from.path), templateParameters(rule.To.Path)) {
+			return nil, fmt.Errorf("rewrite %s %s: from and to must have the same parameter names", from.method, from.path)
+		}
+		options, err := parseAliasOptions(rule.Visibility, rule.Deprecated, rule.Sunset)
+		if err != nil {
+			return nil, fmt.Errorf("rewrite %s %s: %w", from.method, from.path, err)
+		}
+		if _, exists := unit.aliases[from]; exists {
+			return nil, fmt.Errorf("duplicate rewrite or alias for %s %s", from.method, from.path)
+		}
+		unit.aliases[from] = aliasTarget{operationKey{from.method, rule.To.Path}, rule.To.ServiceName, options, true, false}
+	}
+	if err := checkAliasShapes(unit); err != nil {
+		return nil, err
+	}
+	for from, alias := range unit.aliases {
+		if alias.unselected {
+			unit.passthrough = append(unit.passthrough, from)
+			delete(unit.aliases, from)
+		}
 	}
 	return unit, nil
+}
+
+var rewriteMethods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"}
+
+// checkAliasShapes rejects an alias whose method and path shape is that of
+// another alias, an operation, internal and unselected ones included, or an
+// extra route of the service, so no alias can capture or shadow another route.
+// A rewrite of one of the service's own operations, at exactly its path,
+// replaces it, as rewrites always have.
+func checkAliasShapes(unit *serviceUnit) error {
+	shapes := make(map[operationKey]operationKey)
+	add := func(key operationKey) {
+		shape := operationKey{key.method, pathShape(key.path)}
+		if _, taken := shapes[shape]; !taken {
+			shapes[shape] = key
+		}
+	}
+	for key := range unit.native {
+		add(key)
+	}
+	for _, key := range unit.denied {
+		add(key)
+	}
+	for _, key := range unit.passthrough {
+		add(key)
+	}
+	for _, extra := range unit.extras {
+		add(extra.key)
+	}
+	aliases := slices.SortedFunc(maps.Keys(unit.aliases), compareOperationKeys)
+	for _, from := range aliases {
+		other, taken := shapes[operationKey{from.method, pathShape(from.path)}]
+		_, native := unit.native[from]
+		replaces := unit.aliases[from].rewrite && other == from && (native || slices.Contains(unit.passthrough, from))
+		if taken && !replaces {
+			return fmt.Errorf("alias %s %s has the same path shape as the route %s %s", from.method, from.path, other.method, other.path)
+		}
+	}
+	seen := make(map[operationKey]operationKey, len(aliases))
+	for _, from := range aliases {
+		shape := operationKey{from.method, pathShape(from.path)}
+		if other, taken := seen[shape]; taken {
+			return fmt.Errorf("aliases %s %s and %s %s have the same path shape", other.method, other.path, from.method, from.path)
+		}
+		seen[shape] = from
+	}
+	return nil
 }
 
 // compile builds one candidate from per-service contracts. Every contract is a
@@ -1731,14 +1989,52 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 			warn("rewrite %s %s has missing or rewritten target %s", from.method, from.path, to.path)
 			continue
 		}
-		// An unlisted source, or an owner that does not publish, keeps the
-		// rewrite out of the document. An unlisted target already does.
-		if original.visibility == visibilityUnlisted || !units[owner].binding.published() {
+		// An unlisted alias or source, or an owner that does not publish, keeps
+		// the alias out of the document. An unlisted target already does.
+		if alias.visibility != visibilityPublic || original.visibility == visibilityUnlisted || !units[owner].binding.published() {
 			target.visibility = visibilityUnlisted
 		}
 		// A rewrite keeps the SDK identity of the original public route.
 		target.operationID = original.operationID
+		target.alias = &routeAlias{owner: owner, key: from, successor: to.path, aliasOptions: alias.aliasOptions, rewrite: alias.rewrite}
 		published[from] = target
+	}
+	// An alias preflights like its target: where the target has an OPTIONS
+	// operation, the alias gets one too, unless the owner already routes
+	// OPTIONS on a path of that shape.
+	optionShapes := make(map[string]bool)
+	for _, keys := range [][]operationKey{slices.Collect(maps.Keys(native)), slices.Collect(maps.Keys(aliases)), out.denied, out.passthrough} {
+		for _, key := range keys {
+			if key.method == http.MethodOptions {
+				optionShapes[pathShape(key.path)] = true
+			}
+		}
+	}
+	for _, extra := range out.extras {
+		if extra.key.method == http.MethodOptions {
+			optionShapes[pathShape(extra.key.path)] = true
+		}
+	}
+	for _, from := range slices.SortedFunc(maps.Keys(aliases), compareOperationKeys) {
+		routed, ok := published[from]
+		if !ok || routed.alias == nil || from.method == http.MethodOptions || optionShapes[pathShape(from.path)] {
+			continue
+		}
+		successor := operationKey{http.MethodOptions, routed.alias.successor}
+		target, exists := native[successor]
+		if _, rewritten := aliases[successor]; !exists || rewritten || target.visibility == visibilityInternal {
+			continue
+		}
+		if routed.visibility == visibilityUnlisted {
+			target.visibility = visibilityUnlisted
+		}
+		key := operationKey{http.MethodOptions, from.path}
+		target.operationID = ""
+		target.alias = &routeAlias{owner: routed.alias.owner, key: key, successor: successor.path, aliasOptions: routed.alias.aliasOptions,
+			rewrite: routed.alias.rewrite, derived: true}
+		published[key] = target
+		keyOwners[key] = routed.alias.owner
+		optionShapes[pathShape(from.path)] = true
 	}
 	paths := make(map[string]map[string]any)
 	tags := make(documentTags)
@@ -1759,7 +2055,7 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 		if key.path == bindings.OpenAPI.YAMLPath || key.path == bindings.OpenAPI.JSONPath {
 			return out, &assemblyError{source.service, fmt.Errorf("OpenAPI endpoint conflicts with route %s %s", key.method, key.path)}
 		}
-		out.routes = append(out.routes, compiledOperation{key, source.service, source.path, source.protected})
+		out.routes = append(out.routes, compiledOperation{key, source.service, source.path, source.protected, source.alias})
 		count(keyOwners[key], func(c *serviceCounts) { c.routes++ })
 		operationComponents := components
 		if source.visibility == visibilityUnlisted {
@@ -1858,6 +2154,11 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 	}
 	for _, route := range out.routes {
 		fmt.Fprintf(hash, "%s %s => %s %s %v\n", route.key.method, route.key.path, route.service, route.path, route.protected)
+		// What an alias's responses announce is not in the document when it is
+		// unlisted, so it is part of the revision here.
+		if alias := route.alias; alias != nil {
+			fmt.Fprintf(hash, "alias %s %s => %s deprecated=%v sunset=%s\n", alias.key.method, alias.key.path, alias.successor, alias.deprecated, alias.sunset.Format(time.RFC3339))
+		}
 	}
 	slices.SortFunc(out.extras, func(a, b compiledOperation) int { return compareOperationKeys(a.key, b.key) })
 	for _, extra := range out.extras {
