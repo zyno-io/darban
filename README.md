@@ -354,13 +354,25 @@ prefix `/crm` keeps its URLs.
 - A root service's legacy host serves its own segments at the same paths,
   `/X` for host `/X`, and `404` for any other path.
 - A root service's cookies stay within its segments: one whose path is
-  outside them, such as `Path=/`, is set once for each segment instead.
+  outside them, such as `Path=/`, is set once for each segment instead, and
+  one without an absolute path gets the requested segment, which the
+  browser would otherwise widen to `/` for a path such as `/config`. So a
+  root service may own at most 16 segments.
+- A bindings reload that would stop a serving root service, such as an
+  entry whose prefix is one of its segments, is refused and the active
+  bindings stay. Move the routes out of the root contract first. `-report`
+  and `-check-contract` show the same collision as the root's rejection.
 
 `legacyPrefixes`, on any service, lists former prefixes. A request for
 `/suite/X` is served exactly as `/X`, the same path under the service's
 prefix, would be: the same matching, guards, authorization, CORS,
-preflights and transport. Darban rewrites the request first, so the
-authorizer and the backend see the canonical URL in `X-Original-URI`. Its
+preflights and transport, and the upstream gets the canonical path. The
+authorizer's `X-Original-URI` and `X-Original-URL`, and a `backendAuth`
+backend's, keep the URL as sent, since a request signature covers it. The
+first segment after the legacy prefix is matched decoded, as it was below a
+prefix, and must belong to the same service. `Location` and cookie paths in
+the response keep to the legacy prefix: `Path=/crm` becomes
+`Path=/suite/crm`. Its
 responses add `Deprecation: true` and `Link: <canonical path>;
 rel="successor-version"` (an alias's own link wins), `/metrics` counts them
 under `aliases` with `"legacy": true` and the route's template under the

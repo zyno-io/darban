@@ -97,6 +97,9 @@ func (r *reconciler) reloadBindings(next upstreamBindings, revision string, now 
 		return nil, err
 	}
 	next.requireAuthz = previous.bindings.requireAuthz
+	if err := r.keepsRootService(next); err != nil {
+		return nil, err
+	}
 	r.gateway = previous.withBindings(next, revision, now)
 	r.lastDropped = nil
 	if r.load != nil {
@@ -112,6 +115,38 @@ func (r *reconciler) reloadBindings(next upstreamBindings, revision string, now 
 	warnings := r.lastDropped
 	r.gateway.bindingsStatus.reloaded(warnings)
 	return warnings, nil
+}
+
+// keepsRootService refuses bindings that would take a serving root service
+// off its contract, such as an entry whose prefix is one of its segments: a
+// root service serves many modules, so the change fails instead, and the
+// active bindings stay.
+func (r *reconciler) keepsRootService(next upstreamBindings) error {
+	var roots []string
+	for name, unit := range r.lastGood {
+		if unit.binding.root() {
+			roots = append(roots, name)
+		}
+	}
+	if len(roots) == 0 || r.load == nil {
+		return nil
+	}
+	regs, err := r.load()
+	if err != nil {
+		return retryableError{err}
+	}
+	_, report := compile(regs, next, r.lastGood)
+	for _, name := range roots {
+		if report.accepted[name] != nil {
+			continue
+		}
+		reason := report.dropped[name]
+		if reason == "" {
+			reason = report.services[name].rejection
+		}
+		return fmt.Errorf("the bindings would stop the root service %s: %s", name, reason)
+	}
+	return nil
 }
 
 // watchBindings reads the bindings file every interval and reloads it when

@@ -1912,6 +1912,10 @@ func compileService(reg registration, binding serviceBinding, bindings upstreamB
 	return unit, nil
 }
 
+// maxRootSegments bounds a root service's segments, since a cookie for a
+// path outside them is set once for each.
+const maxRootSegments = 16
+
 // rootSegments returns the first path segments of every route of a root
 // service: its operations (internal and unselected ones included), aliases
 // and extra routes. Each must be a literal, so the service cannot capture
@@ -1952,9 +1956,16 @@ func rootSegments(unit *serviceUnit, bindings upstreamBindings) ([]string, error
 		}
 	}
 	sorted := slices.Sorted(maps.Keys(segments))
+	if len(sorted) > maxRootSegments {
+		return nil, fmt.Errorf("a service with the prefix / may own at most %d first path segments, not %d", maxRootSegments, len(sorted))
+	}
 	for _, segment := range sorted {
 		if claim, taken := bindings.claims[segment]; taken {
-			return nil, fmt.Errorf("path segment %s collides with %s", segment, claim.reason)
+			hint := ""
+			if claim.service != "" && claim.service != unit.reg.serviceName {
+				hint = "; move those routes out of the root contract before that bindings entry claims it"
+			}
+			return nil, fmt.Errorf("path segment %s collides with %s%s", segment, claim.reason, hint)
 		}
 	}
 	return sorted, nil

@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -199,13 +202,21 @@ func TestLegacyPrefixServesLikeTheCanonicalPath(t *testing.T) {
 				gotURI = r.authorizer.Header.Get("X-Original-URI")
 			}
 			label := name + ": " + test.method + " " + test.path
+			// The authorizer sees the URL as sent, which a signature covers.
+			if wantURI != "" {
+				wantURI = "/suite" + wantURI
+			}
 			if got.Code != want.Code || r.sent() != wantSent || gotURI != wantURI {
 				t.Errorf("%s: legacy %d %q %q, canonical %d %q %q", label, got.Code, r.sent(), gotURI, want.Code, wantSent, wantURI)
 			}
-			if req := r.upstream["suite"]; req != nil && bindings.Services["suite"].BackendAuth && req.Header.Get("X-Original-URI") != test.path {
+			if req := r.upstream["suite"]; req != nil && bindings.Services["suite"].BackendAuth && req.Header.Get("X-Original-URI") != "/suite"+test.path {
 				t.Errorf("%s: backend X-Original-URI %q", label, req.Header.Get("X-Original-URI"))
 			}
-			for _, header := range []string{"Access-Control-Allow-Origin", "Access-Control-Allow-Credentials", "Access-Control-Allow-Methods", "Set-Cookie"} {
+			// Cookies keep to the paths the request used.
+			if cookie := want.Header().Get("Set-Cookie"); got.Header().Get("Set-Cookie") != strings.Replace(cookie, "Path=/", "Path=/suite/", 1) {
+				t.Errorf("%s: Set-Cookie %q, canonical %q", label, got.Header().Get("Set-Cookie"), cookie)
+			}
+			for _, header := range []string{"Access-Control-Allow-Origin", "Access-Control-Allow-Credentials", "Access-Control-Allow-Methods"} {
 				if got.Header().Get(header) != want.Header().Get(header) {
 					t.Errorf("%s: %s %q, canonical %q", label, header, got.Header().Get(header), want.Header().Get(header))
 				}
@@ -232,13 +243,17 @@ func TestLegacyPrefixGuardsAndMetrics(t *testing.T) {
 	r := newRootRig(t, rootBindings(nil, serviceBinding{}, serviceBinding{}), rootRegs()...)
 	for _, path := range []string{
 		"/sui%74e/crm/contacts", "/suite//crm/contacts", "/suite/crm/./contacts", "/suite/crm/%2e%2e/contacts",
-		"/suite/crm/contacts/a%2Fb", "/suite", "/suite/", "/suite/sales/items", "/suite/suite/crm/contacts", "/suite/cr%6D/contacts",
+		"/suite/crm/contacts/a%2Fb", "/suite", "/suite/", "/suite/sales/items", "/suite/suite/crm/contacts", "/suite/%73ales/items",
 	} {
 		if res := r.do("GET", api, path, nil); res.Code != http.StatusNotFound || len(r.upstream) != 0 {
 			t.Errorf("GET %s = %d %q", path, res.Code, r.sent())
 		}
 	}
-	r.do("GET", api, "/suite/crm/contacts/1", nil)
+	// After the legacy prefix the first segment is matched decoded, as it
+	// was when it came after /suite, but only within the same service.
+	if res := r.do("GET", api, "/suite/cr%6D/contacts/1", nil); res.Code != http.StatusTeapot || r.sent() != "suite GET /crm/contacts/1" {
+		t.Errorf("encoded segment after the legacy prefix = %d %q", res.Code, r.sent())
+	}
 	r.do("GET", api, "/suite/crm/contacts/2", nil)
 	r.do("GET", api, "/suite/crm/people/2", nil)
 	hits := map[string]uint64{}
@@ -265,7 +280,10 @@ func TestRootServiceLegacyHost(t *testing.T) {
 	}
 	// Only the root service's own segments: not another service's prefix,
 	// nor its legacy prefix, nor an encoded segment.
-	for _, path := range []string{"/sales/items", "/suite/crm/contacts", "/cr%6D/contacts", "/crm/unknown", "/unknown"} {
+	if res := r.do("GET", host, "/cr%6D/contacts", nil); res.Code != http.StatusTeapot || r.sent() != "suite GET /crm/contacts" {
+		t.Errorf("legacy host encoded segment = %d %q", res.Code, r.sent())
+	}
+	for _, path := range []string{"/sales/items", "/%73ales/items", "/suite/crm/contacts", "/crm/unknown", "/unknown"} {
 		if res := r.do("GET", host, path, nil); res.Code != http.StatusNotFound || len(r.upstream) != 0 {
 			t.Errorf("legacy host GET %s = %d %q", path, res.Code, r.sent())
 		}
@@ -392,7 +410,7 @@ func TestReportShowsRootRouting(t *testing.T) {
 func TestRootReviewFixes(t *testing.T) {
 	// A root service's cookies stay within its segments.
 	headers := http.Header{"Set-Cookie": {"session=1; Path=/", "toss=1; Path=/sales", "kept=1; Path=/crm/x"}}
-	rewriteServiceCookies(headers, serviceBinding{Prefix: "/", segments: []string{"/crm", "/forms"}})
+	rewriteServiceCookies(headers, serviceBinding{Prefix: "/", segments: []string{"/crm", "/forms"}}, "", "/crm/x")
 	want := []string{"session=1; Path=/crm", "session=1; Path=/forms", "toss=1; Path=/crm", "toss=1; Path=/forms", "kept=1; Path=/crm/x"}
 	if got := headers.Values("Set-Cookie"); !slices.Equal(got, want) {
 		t.Errorf("cookies %q, want %q", got, want)
@@ -457,6 +475,147 @@ func TestRootReviewFixes(t *testing.T) {
 	for _, line := range []string{"GET /crm/contacts suite public documented=no -> 404 unmatched\n", "  routing: prefix=/shop segments=- legacyPrefixes=/store\n"} {
 		if !strings.Contains(out.String(), line) {
 			t.Errorf("missing %q in\n%s", line, out.String())
+		}
+	}
+}
+
+// The authorizer sees a legacy-prefix request's URL as sent, so a signature
+// over the URL the caller used verifies.
+func TestLegacyPrefixKeepsTheSignedURL(t *testing.T) {
+	bindings := rootBindings(nil, serviceBinding{}, serviceBinding{})
+	r := newRootRig(t, bindings, rootRegs()...)
+	// The authorizer accepts only a signature of the URL the caller sent.
+	verify := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if q.Header.Get("Authorization") != "Signed "+q.Header.Get("X-Original-URL") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(verify.Close)
+	next := r.h.g.bindings
+	next.Authz = verify.URL
+	r.h.rec.gateway = r.h.g.withBindings(next, "signed", time.Now())
+	r.h.g = r.h.rec.gateway
+	r.h.apply(rootRegs()...)
+	for _, path := range []string{"/suite/crm/contacts?q=1", "/crm/contacts?q=1"} {
+		res := r.do("GET", api, path, http.Header{"Authorization": {"Signed https://" + api + path}})
+		if res.Code != http.StatusTeapot || r.sent() != "suite GET /crm/contacts?q=1" {
+			t.Errorf("signed %s = %d %q", path, res.Code, r.sent())
+		}
+	}
+}
+
+func TestLegacyPrefixCookiesAndLocation(t *testing.T) {
+	root := serviceBinding{Prefix: "/", segments: []string{"/config", "/crm"}}
+	sales := serviceBinding{Prefix: "/sales", Mount: "/api"}
+	for _, test := range []struct {
+		name              string
+		binding           serviceBinding
+		legacy, requested string
+		cookies, want     []string
+	}{
+		{"root canonical", root, "", "/config",
+			[]string{"a=1; Path=/", "b=1", "c=1; Path=rel", "d=1; Path=/crm/x"},
+			[]string{"a=1; Path=/config", "a=1; Path=/crm", "b=1; Path=/config", "c=1; Path=/config", "d=1; Path=/crm/x"}},
+		{"root legacy", root, "/suite", "/crm/contacts",
+			[]string{"a=1; Path=/", "b=1", "d=1; Path=/crm/x", "e=1; Path=/sales"},
+			[]string{"a=1; Path=/suite/", "b=1; Path=/suite/crm", "d=1; Path=/suite/crm/x", "e=1; Path=/suite/sales"}},
+		{"prefixed legacy", sales, "/shop", "/sales/items",
+			[]string{"a=1; Path=/api/items", "b=1; Path=/elsewhere", "c=1"},
+			[]string{"a=1; Path=/shop/items", "b=1; Path=/shop", "c=1"}},
+	} {
+		headers := http.Header{"Set-Cookie": test.cookies}
+		rewriteServiceCookies(headers, test.binding, test.legacy, test.requested)
+		if got := headers.Values("Set-Cookie"); !slices.Equal(got, test.want) {
+			t.Errorf("%s: cookies %q, want %q", test.name, got, test.want)
+		}
+	}
+	target, _ := url.Parse("http://suite.fixtures.svc.cluster.local:80")
+	for _, test := range []struct {
+		name, legacy, location, want string
+		binding                      serviceBinding
+	}{
+		{"root canonical", "", "http://suite.fixtures.svc.cluster.local:80/crm/contacts/7?x=1", "/crm/contacts/7?x=1", root},
+		{"root legacy", "/suite", "http://suite.fixtures.svc.cluster.local:80/crm/contacts/7?x=1", "/suite/crm/contacts/7?x=1", root},
+		{"root legacy relative", "/suite", "/crm/contacts", "/suite/crm/contacts", root},
+		{"prefixed legacy", "/shop", "http://suite.fixtures.svc.cluster.local:80/api/items", "/shop/items", sales},
+		{"elsewhere", "/suite", "https://example.net/crm", "https://example.net/crm", root},
+	} {
+		request := httptest.NewRequest("GET", "http://suite.fixtures.svc.cluster.local:80/crm/contacts", nil)
+		response := &http.Response{Header: http.Header{"Location": {test.location}}, Request: request}
+		rewriteServiceLocation(response, test.binding, target, test.legacy)
+		if got := response.Header.Get("Location"); got != test.want {
+			t.Errorf("%s: Location %q, want %q", test.name, got, test.want)
+		}
+	}
+}
+
+func TestRootServiceLimitsAndRewrites(t *testing.T) {
+	bindings := rootBindings(nil, withOrigin(serviceBinding{}), withOrigin(serviceBinding{}))
+	// At most 16 segments, since a host-wide cookie is set once per segment.
+	var paths strings.Builder
+	paths.WriteString("openapi: 3.1.0\npaths:\n")
+	for i := range 17 {
+		paths.WriteString(strings.TrimPrefix(anonymousContract(fmt.Sprintf("/s%d/x", i), fmt.Sprintf("op%d", i)), "openapi: 3.1.0\npaths:\n"))
+	}
+	_, report := compile([]registration{{serviceName: "suite", openAPI: paths.String(), rewrites: "[]"}}, bindings, nil)
+	if rejection := report.services["suite"].rejection; !strings.Contains(rejection, "at most 16 first path segments, not 17") {
+		t.Errorf("17 segments: %q", rejection)
+	}
+	// A root rewrite claims its from-path's segment too.
+	rewrite := registration{serviceName: "suite", openAPI: rootContract,
+		rewrites: `[{from: {method: GET, path: /sales/moved}, to: {serviceName: sales, path: /items}}]`}
+	_, report = compile([]registration{rewrite, contractFor("sales", "/items", "salesItems")}, bindings, nil)
+	if rejection := report.services["suite"].rejection; !strings.Contains(rejection, "path segment /sales collides with the prefix of bindings.services.sales; move those routes") {
+		t.Errorf("rewrite into a reserved segment: %q", rejection)
+	}
+}
+
+// A bindings reload that would stop a serving root service is refused, and
+// the active bindings keep serving it.
+func TestReloadKeepsTheRootService(t *testing.T) {
+	r := newRootRig(t, rootBindings(nil, serviceBinding{}, serviceBinding{}), rootRegs()...)
+	next := r.h.g.bindings
+	next.Services = maps.Clone(next.Services)
+	next.Services["forms"] = serviceBinding{Prefix: "/forms", Origin: next.Services["sales"].Origin}
+	if _, err := r.h.rec.reloadBindings(next, "forms", time.Now()); err == nil ||
+		!strings.Contains(err.Error(), "the bindings would stop the root service suite: ") || !strings.Contains(err.Error(), "path segment /forms") {
+		t.Fatalf("reload: %v", err)
+	}
+	if _, taken := r.h.rec.gateway.bindings.Services["forms"]; taken {
+		t.Error("the refused bindings became active")
+	}
+	if res := r.do("GET", api, "/forms/f", nil); res.Code != http.StatusTeapot {
+		t.Errorf("root service after the refused reload = %d", res.Code)
+	}
+	// One-shot checks name the cause.
+	var out bytes.Buffer
+	next.Authz = "http://authz.fixtures.svc.cluster.local:80"
+	writeReport(&out, rootRegs(), next)
+	if !strings.Contains(out.String(), "rejected: service suite: path segment /forms collides with the prefix of bindings.services.forms; move those routes out of the root contract") {
+		t.Errorf("report:\n%s", out.String())
+	}
+	// A reload that leaves the root service alone applies.
+	harmless := r.h.g.bindings
+	harmless.Services = maps.Clone(harmless.Services)
+	harmless.Services["billing"] = serviceBinding{Prefix: "/billing", Origin: harmless.Services["sales"].Origin}
+	if _, err := r.h.rec.reloadBindings(harmless, "billing", time.Now()); err != nil {
+		t.Fatalf("harmless reload: %v", err)
+	}
+}
+
+// A legacy prefix of a prefixed service serves its paths under the prefix.
+func TestPrefixedLegacyPrefixServes(t *testing.T) {
+	r := newRootRig(t, rootBindings(nil, serviceBinding{}, serviceBinding{LegacyPrefixes: []string{"/shop"}}), rootRegs()...)
+	res := r.do("GET", api, "/shop/items?x=1", nil)
+	if res.Code != http.StatusTeapot || r.sent() != "sales GET /items?x=1" || res.Header().Get("Deprecation") != "true" ||
+		res.Header().Get("Link") != `</sales/items>; rel="successor-version"` {
+		t.Errorf("legacy prefix = %d %q %v", res.Code, r.sent(), res.Header())
+	}
+	for _, path := range []string{"/shop/crm/contacts", "/shop", "/sh%6Fp/items"} {
+		if res := r.do("GET", api, path, nil); res.Code != http.StatusNotFound {
+			t.Errorf("GET %s = %d", path, res.Code)
 		}
 	}
 }

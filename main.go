@@ -357,9 +357,10 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 	switch {
 	case legacyPrefix == rootPrefix:
 		// A root service's legacy host serves the root service's own first
-		// segments, matched as they are.
+		// segments. The host names the service, so the first segment is
+		// matched decoded, as it was below a prefix.
 		matchPrefix = ""
-		if routePrefix(r.URL.Path) != prefix {
+		if prefix = routePrefix(r.URL.Path); !pathSegment.MatchString(strings.TrimPrefix(prefix, "/")) {
 			writeStatus(w, http.StatusNotFound)
 			return
 		}
@@ -386,8 +387,9 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 		return
 	}
 	// A legacy prefix serves the same path under the service's prefix: the
-	// request continues as if it had been sent there, so the authorizer and
-	// the backend see the canonical URL.
+	// request is matched and sent upstream as that path. RequestURI stays as
+	// sent, so the authorizer's X-Original-URI and X-Original-URL, which a
+	// signature may cover, name the URL the caller used.
 	legacyNamed := ""
 	if service, named := active.legacyPrefixes[prefix]; named && legacyPrefix == "" && !active.unserved[prefix] {
 		binding := active.services[service]
@@ -402,12 +404,13 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 		if r.URL.RawPath != "" {
 			r.URL.RawPath = binding.join(r.URL.RawPath[len(prefix):])
 		}
-		_, query, hasQuery := strings.Cut(r.RequestURI, "?")
-		r.RequestURI = canonical
-		if hasQuery {
-			r.RequestURI += "?" + query
+		// The first segment is matched decoded, as any segment after a
+		// prefix always was; it must still belong to the same service.
+		legacyNamed, path, prefix = prefix, canonical, routePrefix(r.URL.Path)
+		if binding.root() && !pathSegment.MatchString(strings.TrimPrefix(prefix, "/")) {
+			writeStatus(w, http.StatusNotFound)
+			return
 		}
-		legacyNamed, path, prefix = prefix, canonical, routePrefix(canonical)
 		if active.owners[prefix] != service {
 			writeStatus(w, http.StatusNotFound)
 			return
@@ -487,7 +490,7 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 	// Anonymous operations and backendAuth services leave authorization to
 	// the backend, with the caller's Authorization.
 	backendAuthorization := !registered.protected || proxy.binding.BackendAuth || backendPreflight
-	g.serveService(w, r, proxy, target, backendAuthorization, preflight, method, upstreamMethod)
+	g.serveService(w, r, proxy, target, backendAuthorization, preflight, method, upstreamMethod, legacyNamed)
 }
 
 func main() {
