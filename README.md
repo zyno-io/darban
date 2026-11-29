@@ -232,6 +232,8 @@ such as probes, static assets and event streams:
   end in `/*` for a subtree, which also matches the path without it.
 - `auth` is `gateway` (the authorizer decides, which needs `authz`) or
   `none` (the backend does). A `backendAuth` service takes only `none`.
+- `legacyOnly: true` serves the route only under the service's
+  `legacyPrefixes` (see [Root service and legacy prefixes](#root-service-and-legacy-prefixes)).
 
 They use the same matcher and guards as operations. An operation of the same
 shape keeps its own policy. Unknown keys, two routes of one method and path
@@ -354,14 +356,23 @@ prefix `/crm` keeps its URLs.
 - A root service's legacy host serves its own segments at the same paths,
   `/X` for host `/X`, and `404` for any other path.
 - A root service's cookies stay within its segments: one whose path is
-  outside them, such as `Path=/`, is set once for each segment instead, and
-  one without an absolute path gets the requested segment, which the
-  browser would otherwise widen to `/` for a path such as `/config`. So a
-  root service may own at most 16 segments.
-- A bindings reload that would stop a serving root service, such as an
-  entry whose prefix is one of its segments, is refused and the active
-  bindings stay. Move the routes out of the root contract first. `-report`
-  and `-check-contract` show the same collision as the root's rejection.
+  outside them, such as `Path=/`, is set once for each segment instead, so
+  a root service may own at most 16 segments. A cookie without an absolute
+  path, on a request for a root segment, gets that segment, whichever
+  service serves the path, since the browser would widen it to `/` for a
+  path such as `/config`.
+- A bindings entry whose prefix is one of the root's segments rejects the
+  root contract. A running gateway refuses such a reload while the root
+  service serves, keeps the active bindings, and tries the same content
+  again when the contracts change, so it applies once the routes have moved
+  out of the root contract. A new pod that would lose the root service to
+  it stays unready, so a rollout or scale-out stalls instead of serving
+  without it; a pod that was ready stays ready. `-report` and
+  `-check-contract` show the collision as the root's rejection.
+- An extra route with `legacyOnly: true` is served only under the service's
+  legacy prefixes, such as `/suite/healthz`, and is not one of a root
+  service's segments: `/healthz` returns `404`. It needs `legacyPrefixes`,
+  and `-report` lists it at its legacy paths.
 
 `legacyPrefixes`, on any service, lists former prefixes. A request for
 `/suite/X` is served exactly as `/X`, the same path under the service's
@@ -370,11 +381,14 @@ preflights and transport, and the upstream gets the canonical path. The
 authorizer's `X-Original-URI` and `X-Original-URL`, and a `backendAuth`
 backend's, keep the URL as sent, since a request signature covers it. The
 first segment after the legacy prefix is matched decoded, as it was below a
-prefix, and must belong to the same service. `Location` and cookie paths in
-the response keep to the legacy prefix: `Path=/crm` becomes
-`Path=/suite/crm`. Its
+prefix, and must belong to the same service. When the service itself
+serves the response, `Location` and cookie paths keep to the legacy prefix:
+`Path=/crm` becomes `Path=/suite/crm`. A cookie without a path is left to
+the browser, whose default stays inside the prefix. An alias to another
+service keeps that service's paths, as on the canonical path. Its
 responses add `Deprecation: true` and `Link: <canonical path>;
-rel="successor-version"` (an alias's own link wins), `/metrics` counts them
+rel="successor-version"`, the decoded canonical path (an alias's own link
+wins), `/metrics` counts them
 under `aliases` with `"legacy": true` and the route's template under the
 legacy prefix, and they are never published. A legacy prefix reaches only its
 own service: `/suite/sales/items` returns `404`. It returns `503` while its

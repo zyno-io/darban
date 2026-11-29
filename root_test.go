@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -20,6 +22,8 @@ type rootRig struct {
 	h          *skipHarness
 	upstream   map[string]*http.Request
 	authorizer *http.Request
+	// extra are response headers every upstream adds.
+	extra http.Header
 }
 
 const rootContract = `openapi: 3.1.0
@@ -72,6 +76,9 @@ func newRootRig(t *testing.T, bindings upstreamBindings, regs ...registration) *
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
 			r.upstream[name] = q.Clone(q.Context())
 			w.Header().Set("Set-Cookie", "session=1; Path=/crm")
+			for header, values := range r.extra {
+				w.Header()[header] = append(w.Header()[header], values...)
+			}
 			w.WriteHeader(http.StatusTeapot)
 		}))
 		t.Cleanup(server.Close)
@@ -510,23 +517,27 @@ func TestLegacyPrefixCookiesAndLocation(t *testing.T) {
 	root := serviceBinding{Prefix: "/", segments: []string{"/config", "/crm"}}
 	sales := serviceBinding{Prefix: "/sales", Mount: "/api"}
 	for _, test := range []struct {
-		name              string
-		binding           serviceBinding
-		legacy, requested string
-		cookies, want     []string
+		name            string
+		binding         serviceBinding
+		legacy, segment string
+		cookies, want   []string
 	}{
 		{"root canonical", root, "", "/config",
 			[]string{"a=1; Path=/", "b=1", "c=1; Path=rel", "d=1; Path=/crm/x"},
 			[]string{"a=1; Path=/config", "a=1; Path=/crm", "b=1; Path=/config", "c=1; Path=/config", "d=1; Path=/crm/x"}},
-		{"root legacy", root, "/suite", "/crm/contacts",
+		// Under a legacy prefix the browser's default path already stays in it.
+		{"root legacy", root, "/suite", "",
 			[]string{"a=1; Path=/", "b=1", "d=1; Path=/crm/x", "e=1; Path=/sales"},
-			[]string{"a=1; Path=/suite/", "b=1; Path=/suite/crm", "d=1; Path=/suite/crm/x", "e=1; Path=/suite/sales"}},
-		{"prefixed legacy", sales, "/shop", "/sales/items",
+			[]string{"a=1; Path=/suite/", "b=1", "d=1; Path=/suite/crm/x", "e=1; Path=/suite/sales"}},
+		// A root path served by another service scopes its pathless cookie.
+		{"root path to another service", sales, "", "/config",
+			[]string{"a=1", "b=1; Path=/api/items"}, []string{"a=1; Path=/config", "b=1; Path=/sales/items"}},
+		{"prefixed legacy", sales, "/shop", "",
 			[]string{"a=1; Path=/api/items", "b=1; Path=/elsewhere", "c=1"},
 			[]string{"a=1; Path=/shop/items", "b=1; Path=/shop", "c=1"}},
 	} {
 		headers := http.Header{"Set-Cookie": test.cookies}
-		rewriteServiceCookies(headers, test.binding, test.legacy, test.requested)
+		rewriteServiceCookies(headers, test.binding, test.legacy, test.segment)
 		if got := headers.Values("Set-Cookie"); !slices.Equal(got, test.want) {
 			t.Errorf("%s: cookies %q, want %q", test.name, got, test.want)
 		}
@@ -617,5 +628,166 @@ func TestPrefixedLegacyPrefixServes(t *testing.T) {
 		if res := r.do("GET", api, path, nil); res.Code != http.StatusNotFound {
 			t.Errorf("GET %s = %d", path, res.Code)
 		}
+	}
+}
+
+// A new pod whose bindings take a segment from the root service stays
+// unready, so a rollout stalls, until the root contract gives it up.
+func TestRootLossKeepsANewPodUnready(t *testing.T) {
+	bindings := rootBindings(nil, serviceBinding{}, serviceBinding{})
+	bindings.Services["forms"] = serviceBinding{Prefix: "/forms"}
+	r := newRootRig(t, bindings, rootRegs()...)
+	if r.h.active.Load() == nil || r.h.rec.ready.Load() {
+		t.Fatal("a pod that lost its root service is ready")
+	}
+	if status := r.h.status()["suite"]; !strings.Contains(status.Reason, "path segment /forms collides with the prefix of bindings.services.forms") {
+		t.Errorf("status %+v", status)
+	}
+	moved := rootRegs()
+	moved[0].openAPI = strings.Replace(rootContract, "  /forms/{id}:", "  /formsx/{id}:", 1)
+	r.h.apply(moved...)
+	if !r.h.rec.ready.Load() {
+		t.Fatal("not ready once the root contract moved its routes")
+	}
+	// Readiness, once reached, never goes back for this.
+	r.h.apply(rootRegs()...)
+	if !r.h.rec.ready.Load() {
+		t.Error("a ready pod became unready")
+	}
+}
+
+// A refused root-loss reload is tried again once the contracts change, so
+// the bindings apply after the operator moves the routes.
+func TestRefusedRootReloadAppliesAfterTheContractsChange(t *testing.T) {
+	origin := teapotUpstream(t)
+	body := func(extra string) string {
+		return fmt.Sprintf(`{"hostname": "api.example.net", "services": {"suite": {"prefix": "/", "legacyPrefixes": ["/suite"], "origin": %q},
+			"sales": {"prefix": "/sales", "origin": %q}%s}}`, origin, origin, extra)
+	}
+	files := newConfigMapDir(t, body(""))
+	bindings, revision, err := readBindings(files.path(), true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var active atomic.Pointer[snapshot]
+	g := newGateway(bindings)
+	rec := &reconciler{gateway: g, active: &active}
+	var regs atomic.Pointer[[]registration]
+	setContracts := func(list ...registration) {
+		regs.Store(&list)
+		rec.apply(func() ([]registration, error) { return *regs.Load(), nil })
+	}
+	setContracts(rootRegs()...)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); rec.watchBindings(ctx, files.path(), true, revision, 5*time.Millisecond) }()
+	t.Cleanup(func() { cancel(); <-done })
+	waitFor := func(what string, predicate func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); !predicate(); time.Sleep(2 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+		}
+	}
+	formsActive := func() bool {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		_, ok := rec.gateway.bindings.Services["forms"]
+		return ok
+	}
+	files.write(body(`, "forms": {"prefix": "/forms", "origin": "` + origin + `"}`))
+	waitFor("the refusal", func() bool {
+		err, _ := g.bindingsStatus.read()
+		return err != nil && strings.Contains(err.Message, "would stop the root service suite")
+	})
+	parses := rec.bindingsParses.Load()
+	time.Sleep(50 * time.Millisecond)
+	if formsActive() || rec.bindingsParses.Load() != parses {
+		t.Fatalf("refused content applied or was parsed again: %d -> %d", parses, rec.bindingsParses.Load())
+	}
+	moved := rootRegs()
+	moved[0].openAPI = strings.Replace(rootContract, "  /forms/{id}:", "  /formsx/{id}:", 1)
+	setContracts(moved...)
+	waitFor("the bindings to apply", formsActive)
+}
+
+// Under a legacy prefix, a response of another service, through an alias,
+// keeps that service's paths; a pathless cookie keeps the browser's default,
+// and the successor link names the decoded path.
+func TestLegacyPrefixResponsesFollowTheirService(t *testing.T) {
+	regs := rootRegs()
+	regs[0].rewrites = `[{from: {method: GET, path: /crm/moved}, to: {serviceName: sales, path: /items}},
+		{from: {method: GET, path: /moved}, to: {serviceName: sales, path: /items}}]`
+	r := newRootRig(t, rootBindings(nil, serviceBinding{}, serviceBinding{}), regs...)
+	r.extra = http.Header{"Location": {"/items/next"}, "Set-Cookie": {"np=1"}}
+	for _, test := range []struct {
+		path, location string
+		cookies        []string
+	}{
+		{"/suite/crm/moved", "/sales/items/next", []string{"session=1; Path=/sales/crm", "np=1"}},
+		{"/crm/moved", "/sales/items/next", []string{"session=1; Path=/sales/crm", "np=1; Path=/crm"}},
+		// A one-segment root path served by another service scopes its
+		// pathless cookie to that segment, not to /.
+		{"/moved", "/sales/items/next", []string{"session=1; Path=/sales/crm", "np=1; Path=/moved"}},
+		{"/suite/moved", "/sales/items/next", []string{"session=1; Path=/sales/crm", "np=1"}},
+		// The root service's own responses keep to the legacy prefix, and a
+		// pathless cookie stays as the backend sent it, as before.
+		{"/suite/crm/contacts", "/suite/items/next", []string{"session=1; Path=/suite/crm", "np=1"}},
+	} {
+		res := r.do("GET", api, test.path, nil)
+		if res.Code != http.StatusTeapot || res.Header().Get("Location") != test.location || !slices.Equal(res.Header().Values("Set-Cookie"), test.cookies) {
+			t.Errorf("%s = %d Location %q cookies %q", test.path, res.Code, res.Header().Get("Location"), res.Header().Values("Set-Cookie"))
+		}
+	}
+	if res := r.do("GET", api, "/suite/%63rm/contacts", nil); res.Header().Get("Link") != `</crm/contacts>; rel="successor-version"` {
+		t.Errorf("encoded segment link %q", res.Header().Get("Link"))
+	}
+}
+
+// A legacyOnly extra route is served only under the legacy prefixes, and is
+// not a root segment.
+func TestLegacyOnlyExtraRoutes(t *testing.T) {
+	suite := serviceBinding{ExtraRoutes: []extraRoute{{Method: "GET", Path: "/healthz", Auth: extraAuthNone, LegacyOnly: true}}}
+	sales := serviceBinding{LegacyPrefixes: []string{"/shop"}, ExtraRoutes: []extraRoute{{Method: "GET", Path: "/status", Auth: extraAuthNone, LegacyOnly: true}}}
+	bindings := rootBindings(nil, suite, sales)
+	r := newRootRig(t, bindings, rootRegs()...)
+	if segments := r.h.status()["suite"].Segments; !slices.Equal(segments, []string{"/crm", "/forms", "/zrpc"}) {
+		t.Errorf("segments %v", segments)
+	}
+	for _, test := range []struct {
+		host, path string
+		code       int
+		sent       string
+	}{
+		{api, "/suite/healthz", http.StatusTeapot, "suite GET /healthz"},
+		{api, "/shop/status", http.StatusTeapot, "sales GET /status"},
+		{api, "/healthz", http.StatusNotFound, ""},
+		{api, "/sales/status", http.StatusNotFound, ""},
+		{"suite.example.net", "/healthz", http.StatusNotFound, ""},
+		{api, "/suite/healthz/x", http.StatusNotFound, ""},
+	} {
+		if res := r.do("GET", test.host, test.path, nil); res.Code != test.code || r.sent() != test.sent {
+			t.Errorf("%s%s = %d %q", test.host, test.path, res.Code, r.sent())
+		}
+	}
+	if res := r.do("GET", api, "/suite/healthz", nil); res.Header().Get("Deprecation") != "true" {
+		t.Errorf("legacyOnly headers %v", res.Header())
+	}
+	bindings = rootBindings(nil, withOrigin(suite), withOrigin(sales))
+	bindings.Authz = "http://authz.fixtures.svc.cluster.local:80"
+	var out bytes.Buffer
+	writeReport(&out, rootRegs(), bindings)
+	for _, line := range []string{"GET /suite/healthz suite extra auth=none legacyOnly -> proxy auth=none\n", "GET /shop/status sales extra auth=none legacyOnly -> proxy auth=none\n",
+		"  routing: prefix=/ segments=/crm,/forms,/zrpc legacyPrefixes=/suite\n"} {
+		if !strings.Contains(out.String(), line) {
+			t.Errorf("missing %q in\n%s", line, out.String())
+		}
+	}
+	// legacyOnly needs legacy prefixes.
+	plain := rootBindings(nil, serviceBinding{}, serviceBinding{ExtraRoutes: []extraRoute{{Method: "GET", Path: "/status", Auth: extraAuthNone, LegacyOnly: true}}})
+	plain.Authz = "http://authz.fixtures.svc.cluster.local:80"
+	if _, err := parseBindingsValue(plain); err == nil || !strings.Contains(err.Error(), "legacyOnly, which needs legacyPrefixes") {
+		t.Errorf("legacyOnly without legacy prefixes: %v", err)
 	}
 }

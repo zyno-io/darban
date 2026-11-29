@@ -42,6 +42,8 @@ type registeredRoute struct {
 	protected bool
 	// alias is set for an alias of an operation.
 	alias *routeAlias
+	// legacyOnly marks an extra route served only under legacy prefixes.
+	legacyOnly bool
 }
 
 var (
@@ -166,6 +168,9 @@ type snapshot struct {
 	// served service's legacy prefixes to it.
 	root           string
 	legacyPrefixes map[string]string
+	// legacyOnly maps the first segment of a root service's legacyOnly extra
+	// routes to the service.
+	legacyOnly map[string]string
 	// unserved holds the prefixes of bound services with no accepted
 	// contract, which fail closed.
 	unserved map[string]bool
@@ -254,6 +259,7 @@ func (g *gateway) build(compiled candidate) *snapshot {
 		proxies:          make(map[string]*serviceProxy, len(compiled.services)),
 		owners:           maps.Clone(compiled.owners),
 		legacyPrefixes:   make(map[string]string),
+		legacyOnly:       make(map[string]string),
 		root:             compiled.root,
 		unserved:         make(map[string]bool, len(compiled.unserved)),
 		denied:           make(map[operationKey]bool, len(compiled.denied)),
@@ -308,13 +314,17 @@ func (g *gateway) build(compiled candidate) *snapshot {
 		active.passthrough[key] = true
 	}
 	register := func(route compiledOperation) registeredRoute {
-		return registeredRoute{key: route.key, service: route.service, path: route.path, protected: route.protected, alias: route.alias}
+		return registeredRoute{key: route.key, service: route.service, path: route.path, protected: route.protected, alias: route.alias,
+			legacyOnly: route.legacyOnly}
 	}
 	for _, route := range compiled.routes {
 		active.routes[route.key] = register(route)
 	}
 	for _, extra := range compiled.extras {
 		active.extras[extra.key] = register(extra)
+		if extra.legacyOnly && compiled.services[extra.service].root() {
+			active.legacyOnly[routePrefix(extra.key.path)] = extra.service
+		}
 	}
 	active.routeTable()
 	return active
@@ -411,7 +421,9 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 			writeStatus(w, http.StatusNotFound)
 			return
 		}
-		if active.owners[prefix] != service {
+		// A legacyOnly extra route's segment belongs to no prefix: only that
+		// route is served there (see below).
+		if active.owners[prefix] != service && active.legacyOnly[prefix] != service {
 			writeStatus(w, http.StatusNotFound)
 			return
 		}
@@ -470,9 +482,31 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 		}
 		g.announceAlias(w, registered.alias, match.params, legacyPrefix != "")
 	}
+	// A legacyOnly extra route serves only under its service's legacy
+	// prefixes, and is all a legacyOnly segment serves.
+	if registered.legacyOnly && legacyNamed == "" ||
+		legacyNamed != "" && active.owners[prefix] != active.legacyPrefixes[legacyNamed] &&
+			(!registered.legacyOnly || registered.service != active.legacyPrefixes[legacyNamed]) {
+		writeStatus(w, http.StatusNotFound)
+		return
+	}
+	// Responses keep to the legacy prefix only when its own service serves
+	// them; an alias to another service keeps that service's paths.
+	responseLegacy := ""
 	if legacyNamed != "" {
 		service := active.legacyPrefixes[legacyNamed]
-		g.announceLegacyPrefix(w, service, active.services[service], legacyNamed, registered, r.URL.EscapedPath())
+		// The successor is the decoded path, so an encoded segment the
+		// request used does not make it a 404.
+		g.announceLegacyPrefix(w, service, active.services[service], legacyNamed, registered, (&url.URL{Path: r.URL.Path}).EscapedPath())
+		if registered.service == service {
+			responseLegacy = legacyNamed
+		}
+	}
+	// A cookie without a path for a request to a root service's segment is
+	// scoped to that segment, whichever service serves the path.
+	rootSegment := ""
+	if legacyNamed == "" && legacyPrefix == "" && active.root != "" && active.owners[prefix] == active.root {
+		rootSegment = prefix
 	}
 	proxy := active.proxies[registered.service]
 	upstreamMethod := ""
@@ -490,7 +524,7 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 	// Anonymous operations and backendAuth services leave authorization to
 	// the backend, with the caller's Authorization.
 	backendAuthorization := !registered.protected || proxy.binding.BackendAuth || backendPreflight
-	g.serveService(w, r, proxy, target, backendAuthorization, preflight, method, upstreamMethod, legacyNamed)
+	g.serveService(w, r, proxy, target, backendAuthorization, preflight, method, upstreamMethod, responseLegacy, rootSegment)
 }
 
 func main() {
@@ -625,7 +659,7 @@ func main() {
 	})
 	probes.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
 		snapshot := active.Load()
-		if snapshot == nil || draining.Load() {
+		if snapshot == nil || draining.Load() || !reload.ready.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}

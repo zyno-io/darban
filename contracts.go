@@ -240,6 +240,9 @@ func (b serviceBinding) validate(name string, bindings upstreamBindings, local, 
 		if err := extra.validate(b, bindings); err != nil {
 			return fmt.Errorf("service %q: %w", name, err)
 		}
+		if extra.LegacyOnly && len(b.LegacyPrefixes) == 0 {
+			return fmt.Errorf("service %q: extra route %s %s is legacyOnly, which needs legacyPrefixes", name, extra.Method, extra.Path)
+		}
 	}
 	if checkOrigins && b.Origin != "" {
 		if _, err := upstreamOrigin(b.Origin, local); err != nil {
@@ -332,6 +335,9 @@ type extraRoute struct {
 	Method string
 	Path   string
 	Auth   string
+	// LegacyOnly serves the route only under the service's legacy prefixes;
+	// a root service does not own its first segment for it.
+	LegacyOnly bool `json:",omitempty"`
 }
 
 const (
@@ -664,6 +670,8 @@ type compiledOperation struct {
 	protected bool
 	// alias is set for a route that is an alias.
 	alias *routeAlias
+	// legacyOnly marks an extra route served only under legacy prefixes.
+	legacyOnly bool
 }
 
 // serviceCounts is what the assembled snapshot does with one service's
@@ -1793,6 +1801,20 @@ type compileReport struct {
 	// dropped describes each last-good unit that no longer compiles with the
 	// bindings, which the service lost.
 	dropped map[string]string
+	// rootCollisions holds, by service, why a root contract is rejected or
+	// dropped because a bindings entry claims one of its segments.
+	rootCollisions map[string]string
+}
+
+// lostRoot describes a root service that has no accepted contract because a
+// bindings entry claims one of its segments, or is empty.
+func (r compileReport) lostRoot() string {
+	for _, name := range slices.Sorted(maps.Keys(r.rootCollisions)) {
+		if r.accepted[name] == nil {
+			return r.rootCollisions[name]
+		}
+	}
+	return ""
 }
 
 // registrationDigest identifies everything a compiled unit depends on: the
@@ -1865,7 +1887,7 @@ func compileService(reg registration, binding serviceBinding, bindings upstreamB
 		if subtree {
 			public, base = public+"/*", base+"/*"
 		}
-		unit.extras = append(unit.extras, compiledOperation{operationKey{extra.Method, public}, reg.serviceName, base, extra.Auth == extraAuthGateway, nil})
+		unit.extras = append(unit.extras, compiledOperation{operationKey{extra.Method, public}, reg.serviceName, base, extra.Auth == extraAuthGateway, nil, extra.LegacyOnly})
 	}
 	for _, rule := range rules {
 		from := operationKey{rule.From.Method, rule.From.Path}
@@ -1939,7 +1961,14 @@ func rootSegments(unit *serviceUnit, bindings upstreamBindings) ([]string, error
 	}
 	routed := slices.Collect(maps.Keys(unit.native))
 	routed = append(routed, slices.Collect(maps.Keys(unit.aliases))...)
+	// A legacyOnly extra route is served under the legacy prefixes only, so
+	// its segment is not owned; it may still not be another service's.
+	var legacyOnly []string
 	for _, extra := range unit.extras {
+		if extra.legacyOnly {
+			legacyOnly = append(legacyOnly, routePrefix(extra.key.path))
+			continue
+		}
 		routed = append(routed, extra.key)
 	}
 	slices.SortFunc(routed, compareOperationKeys)
@@ -1959,17 +1988,24 @@ func rootSegments(unit *serviceUnit, bindings upstreamBindings) ([]string, error
 	if len(sorted) > maxRootSegments {
 		return nil, fmt.Errorf("a service with the prefix / may own at most %d first path segments, not %d", maxRootSegments, len(sorted))
 	}
-	for _, segment := range sorted {
+	for _, segment := range slices.Concat(sorted, legacyOnly) {
 		if claim, taken := bindings.claims[segment]; taken {
-			hint := ""
+			err := fmt.Errorf("path segment %s collides with %s", segment, claim.reason)
 			if claim.service != "" && claim.service != unit.reg.serviceName {
-				hint = "; move those routes out of the root contract before that bindings entry claims it"
+				return nil, &rootCollisionError{fmt.Errorf("%w; move those routes out of the root contract before that bindings entry claims it", err)}
 			}
-			return nil, fmt.Errorf("path segment %s collides with %s%s", segment, claim.reason, hint)
+			return nil, err
 		}
 	}
 	return sorted, nil
 }
+
+// rootCollisionError is a root contract rejected because a bindings entry
+// claims one of its segments. A gateway that would lose its root service to
+// it stays unready (see reconciler.ready) or refuses the bindings.
+type rootCollisionError struct{ error }
+
+func (e *rootCollisionError) Unwrap() error { return e.error }
 
 var rewriteMethods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"}
 
@@ -2086,7 +2122,7 @@ func compile(regs []registration, bindings upstreamBindings, lastGood map[string
 	}
 	effectiveBindings := bindings
 	effectiveBindings.Services = effective
-	lastGood, report.dropped = refreshUnits(lastGood, bindings, effectiveBindings, defaultVisibility)
+	lastGood, report.dropped, report.rootCollisions = refreshUnits(lastGood, bindings, effectiveBindings, defaultVisibility)
 	for _, reg := range sorted {
 		name := reg.serviceName
 		binding, ok := resolved[name]
@@ -2100,6 +2136,12 @@ func compile(regs []registration, bindings upstreamBindings, lastGood map[string
 		unit, err := compileService(reg, binding, effectiveBindings, defaultVisibility)
 		if err != nil {
 			rejected[name] = fmt.Sprintf("service %s: %v", name, err)
+			if collision := (*rootCollisionError)(nil); errors.As(err, &collision) {
+				if report.rootCollisions == nil {
+					report.rootCollisions = make(map[string]string)
+				}
+				report.rootCollisions[name] = rejected[name]
+			}
 			continue
 		}
 		current[name] = unit
@@ -2178,9 +2220,10 @@ func compile(regs []registration, bindings upstreamBindings, lastGood map[string
 // bindings it depends on changed, so that a service kept on its last good
 // contract follows new bindings too. A unit that no longer compiles is
 // dropped, as if it had never been accepted, and described in dropped.
-func refreshUnits(units map[string]*serviceUnit, bindings, effective upstreamBindings, defaultVisibility operationVisibility) (map[string]*serviceUnit, map[string]string) {
-	var out map[string]*serviceUnit
-	var dropped map[string]string
+//
+// collisions holds, of those, the root services a bindings entry took a
+// segment from.
+func refreshUnits(units map[string]*serviceUnit, bindings, effective upstreamBindings, defaultVisibility operationVisibility) (out map[string]*serviceUnit, dropped, collisions map[string]string) {
 	for _, name := range slices.Sorted(maps.Keys(units)) {
 		unit := units[name]
 		binding, _, err := resolveBinding(unit.reg, bindings)
@@ -2200,14 +2243,20 @@ func refreshUnits(units map[string]*serviceUnit, bindings, effective upstreamBin
 				dropped = make(map[string]string)
 			}
 			dropped[name] = fmt.Sprintf("service %s: last good contract no longer compiles with the bindings: %v", name, err)
+			if collision := (*rootCollisionError)(nil); errors.As(err, &collision) {
+				if collisions == nil {
+					collisions = make(map[string]string)
+				}
+				collisions[name] = dropped[name]
+			}
 			continue
 		}
 		out[name] = fresh
 	}
 	if out == nil {
-		return units, nil
+		return units, nil, nil
 	}
-	return out, dropped
+	return out, dropped, collisions
 }
 
 // compileStrict treats any rejected contract, and any rewrite into a service
@@ -2567,7 +2616,7 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 		if key.path == bindings.OpenAPI.YAMLPath || key.path == bindings.OpenAPI.JSONPath {
 			return out, &assemblyError{source.service, fmt.Errorf("OpenAPI endpoint conflicts with route %s %s", key.method, key.path)}
 		}
-		out.routes = append(out.routes, compiledOperation{key, source.service, source.path, source.protected, source.alias})
+		out.routes = append(out.routes, compiledOperation{key, source.service, source.path, source.protected, source.alias, false})
 		count(keyOwners[key], func(c *serviceCounts) { c.routes++ })
 		operationComponents := components
 		if source.visibility == visibilityUnlisted {
@@ -2679,6 +2728,9 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 	slices.SortFunc(out.extras, func(a, b compiledOperation) int { return compareOperationKeys(a.key, b.key) })
 	for _, extra := range out.extras {
 		fmt.Fprintf(hash, "extra %s %s => %s %s %v\n", extra.key.method, extra.key.path, extra.service, extra.path, extra.protected)
+		if extra.legacyOnly {
+			fmt.Fprintf(hash, "legacyOnly %s %s\n", extra.key.method, extra.key.path)
+		}
 	}
 	slices.SortFunc(out.denied, compareOperationKeys)
 	out.denied = slices.Compact(out.denied)

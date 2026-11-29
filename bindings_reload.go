@@ -117,6 +117,13 @@ func (r *reconciler) reloadBindings(next upstreamBindings, revision string, now 
 	return warnings, nil
 }
 
+// rootLossError is bindings refused because they would stop the root
+// service. It depends on the contracts too, so the same content is tried
+// again once the contracts change.
+type rootLossError struct{ error }
+
+func (e rootLossError) Unwrap() error { return e.error }
+
 // keepsRootService refuses bindings that would take a serving root service
 // off its contract, such as an entry whose prefix is one of its segments: a
 // root service serves many modules, so the change fails instead, and the
@@ -144,7 +151,7 @@ func (r *reconciler) keepsRootService(next upstreamBindings) error {
 		if reason == "" {
 			reason = report.services[name].rejection
 		}
-		return fmt.Errorf("the bindings would stop the root service %s: %s", name, reason)
+		return rootLossError{fmt.Errorf("the bindings would stop the root service %s: %s", name, reason)}
 	}
 	return nil
 }
@@ -161,6 +168,9 @@ func (r *reconciler) watchBindings(ctx context.Context, path string, local bool,
 	// current is the active revision. failed is a revision whose content was
 	// rejected, which is not tried again; reported is the last error logged.
 	current, failed, reported := revision, "", ""
+	// failedAt is the snapshot revision a root-loss refusal was made against;
+	// the refused content is tried again once the contracts change it.
+	failedAt := ""
 	for {
 		select {
 		case <-ctx.Done():
@@ -177,7 +187,7 @@ func (r *reconciler) watchBindings(ctx context.Context, path string, local bool,
 			}
 			continue
 		}
-		if next != "" && next == failed {
+		if next != "" && next == failed && (failedAt == "" || failedAt == r.activeRevision()) {
 			continue
 		}
 		now := time.Now()
@@ -194,8 +204,13 @@ func (r *reconciler) watchBindings(ctx context.Context, path string, local bool,
 			// does not depend on the content is tried again; both are logged
 			// once per message.
 			var retry retryableError
+			var rootLoss rootLossError
+			failedAt = ""
 			if next != "" && !errors.As(err, &retry) {
 				failed = next
+				if errors.As(err, &rootLoss) {
+					failedAt = r.activeRevision()
+				}
 			}
 			if message := next + " " + err.Error(); message != reported {
 				log.Printf("bindings reload rejected, keeping revision %s: %v", short(current), err)

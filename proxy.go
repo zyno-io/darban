@@ -224,6 +224,9 @@ type serviceRequest struct {
 	// legacyPrefix is the legacy prefix the request was sent under, whose
 	// paths its Location and cookies keep.
 	legacyPrefix string
+	// rootSegment is the root service's segment a request on the canonical
+	// hostname was for, which scopes cookies that name no path.
+	rootSegment string
 }
 
 func (g *gateway) reverseProxy(binding serviceBinding, target *url.URL, transport http.RoundTripper) *httputil.ReverseProxy {
@@ -292,8 +295,7 @@ func (g *gateway) reverseProxy(binding serviceBinding, target *url.URL, transpor
 			}
 			if !state.legacy {
 				rewriteServiceLocation(response, binding, target, state.legacyPrefix)
-				requested, _ := publicFromUpstream(binding, state.path)
-				rewriteServiceCookies(response.Header, binding, state.legacyPrefix, requested)
+				rewriteServiceCookies(response.Header, binding, state.legacyPrefix, state.rootSegment)
 			}
 			return nil
 		},
@@ -308,7 +310,7 @@ func (g *gateway) reverseProxy(binding serviceBinding, target *url.URL, transpor
 // Authorization; otherwise the gateway authorizes and the backend gets the
 // identity. upstreamMethod, when set, replaces the method sent upstream.
 func (g *gateway) serveService(w http.ResponseWriter, r *http.Request, proxy *serviceProxy, upstreamPath string,
-	backendAuthorization, preflight bool, method, upstreamMethod, legacyPrefix string) {
+	backendAuthorization, preflight bool, method, upstreamMethod, legacyPrefix, rootSegment string) {
 	binding := proxy.binding
 	originAllowed := false
 	if !binding.BackendCORS {
@@ -338,7 +340,7 @@ func (g *gateway) serveService(w http.ResponseWriter, r *http.Request, proxy *se
 	state := serviceRequest{
 		identity: caller, backendAuthorization: backendAuthorization, originAllowed: originAllowed,
 		legacy: r.Host != g.bindings.Hostname, clientIP: g.bindings.ClientIP.clientIP(r),
-		method: upstreamMethod, path: upstreamPath, legacyPrefix: legacyPrefix,
+		method: upstreamMethod, path: upstreamPath, legacyPrefix: legacyPrefix, rootSegment: rootSegment,
 	}
 	upstream.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), serviceRequestKey{}, state)))
 }
@@ -413,11 +415,13 @@ func rewriteServiceLocation(response *http.Response, binding serviceBinding, tar
 }
 
 // rewriteServiceCookies maps each cookie's path from the mount to the
-// prefix, or under the legacy prefix a request used. A root service's cookie
-// without an absolute path gets the requested segment, and one for a path
-// outside its segments is set once for each segment, so it never covers
-// another service.
-func rewriteServiceCookies(headers http.Header, binding serviceBinding, legacy, requested string) {
+// prefix, or under the legacy prefix a request used. A cookie without an
+// absolute path, for a request to a root service's segment, gets that
+// segment, since the browser would widen it to / for a path such as /config;
+// under a legacy prefix the browser's default already stays inside it. A
+// root service's cookie for a path outside its segments is set once for each
+// segment, so it never covers another service.
+func rewriteServiceCookies(headers http.Header, binding serviceBinding, legacy, rootSegment string) {
 	raw := headers.Values("Set-Cookie")
 	if len(raw) == 0 {
 		return
@@ -436,10 +440,8 @@ func rewriteServiceCookies(headers http.Header, binding serviceBinding, legacy, 
 			} else {
 				cookie.Path = binding.Prefix
 			}
-		case binding.root():
-			// The browser would default to the request's directory, which is /
-			// for a path such as /config.
-			cookie.Path = routePrefix(requested)
+		case rootSegment != "":
+			cookie.Path = rootSegment
 		}
 		if legacy != "" && strings.HasPrefix(cookie.Path, "/") {
 			cookie.Path = underLegacyPrefix(binding, cookie.Path, legacy)
