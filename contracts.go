@@ -206,6 +206,13 @@ func (b serviceBinding) join(suffix string) string {
 	return b.Prefix + suffix
 }
 
+// underOwnLegacyPrefix reports whether a public path is below one of the
+// service's legacy prefixes.
+func (b serviceBinding) underOwnLegacyPrefix(path string) bool {
+	prefix := routePrefix(path)
+	return len(path) > len(prefix)+1 && slices.Contains(b.LegacyPrefixes, prefix)
+}
+
 // owns reports whether a public path is below the prefix.
 func (b serviceBinding) owns(path string) bool {
 	if b.root() {
@@ -232,16 +239,18 @@ func (b serviceBinding) validate(name string, bindings upstreamBindings, local, 
 	}
 	extras := make(map[operationKey]bool, len(b.ExtraRoutes))
 	for _, extra := range b.ExtraRoutes {
+		// A rewritten route's public path is checked against every route
+		// when its contract is compiled; here only routes without one.
 		key := operationKey{extra.Method, pathShape(extra.Path)}
+		if extra.From != "" {
+			key.path = "from " + pathShape(extra.From)
+		}
 		if extras[key] {
 			return fmt.Errorf("service %q: duplicate or same-shape extra route %s %s", name, extra.Method, extra.Path)
 		}
 		extras[key] = true
 		if err := extra.validate(b, bindings); err != nil {
 			return fmt.Errorf("service %q: %w", name, err)
-		}
-		if extra.LegacyOnly && len(b.LegacyPrefixes) == 0 {
-			return fmt.Errorf("service %q: extra route %s %s is legacyOnly, which needs legacyPrefixes", name, extra.Method, extra.Path)
 		}
 	}
 	if checkOrigins && b.Origin != "" {
@@ -335,9 +344,11 @@ type extraRoute struct {
 	Method string
 	Path   string
 	Auth   string
-	// LegacyOnly serves the route only under the service's legacy prefixes;
-	// a root service does not own its first segment for it.
-	LegacyOnly bool `json:",omitempty"`
+	// From, when set, is the route's public path, as a rewrite's from.path:
+	// the full path, under the service's prefix or one of its legacy
+	// prefixes. Path stays the upstream path. Without From, the public path
+	// is Path with the mount mapped to the prefix.
+	From string `json:",omitempty"`
 }
 
 const (
@@ -363,6 +374,18 @@ func (e extraRoute) validate(binding serviceBinding, bindings upstreamBindings) 
 	}
 	if _, ok := binding.publicPath(base); !ok {
 		return fmt.Errorf("extra route %s %s is outside the mount %q", e.Method, e.Path, binding.Mount)
+	}
+	if e.From != "" {
+		// The public path matches like the upstream one: the same subtree,
+		// and the parameters filled in by name, as for aliases.
+		from, fromSubtree := strings.CutSuffix(e.From, "/*")
+		_, subtree := strings.CutSuffix(e.Path, "/*")
+		switch {
+		case !templatePath(from) || fromSubtree != subtree:
+			return fmt.Errorf("extra route %s %s: from %s must be an operation path, ending in /* exactly when path does", e.Method, e.Path, e.From)
+		case !slices.Equal(templateParameters(from), templateParameters(base)):
+			return fmt.Errorf("extra route %s %s: from %s must have the same parameter names", e.Method, e.Path, e.From)
+		}
 	}
 	return nil
 }
@@ -670,8 +693,6 @@ type compiledOperation struct {
 	protected bool
 	// alias is set for a route that is an alias.
 	alias *routeAlias
-	// legacyOnly marks an extra route served only under legacy prefixes.
-	legacyOnly bool
 }
 
 // serviceCounts is what the assembled snapshot does with one service's
@@ -1789,6 +1810,8 @@ type serviceOutcome struct {
 	// segments are a root service's first path segments, and legacyPrefixes
 	// the service's legacy prefixes.
 	segments, legacyPrefixes []string
+	// extras are the service's extra routes, public and upstream paths.
+	extras []compiledOperation
 }
 
 // compileReport describes what compile did with each service. accepted holds
@@ -1881,13 +1904,21 @@ func compileService(reg registration, binding serviceBinding, bindings upstreamB
 			}
 		}
 	}
+	rewritten := make(map[operationKey]bool)
 	for _, extra := range binding.ExtraRoutes {
 		base, subtree := strings.CutSuffix(extra.Path, "/*")
 		public, _ := binding.publicPath(base)
 		if subtree {
 			public, base = public+"/*", base+"/*"
 		}
-		unit.extras = append(unit.extras, compiledOperation{operationKey{extra.Method, public}, reg.serviceName, base, extra.Auth == extraAuthGateway, nil, extra.LegacyOnly})
+		if extra.From != "" {
+			if !binding.owns(extra.From) && !binding.underOwnLegacyPrefix(extra.From) {
+				return nil, fmt.Errorf("extra route %s %s: from %s is outside the prefix %s and its legacy prefixes", extra.Method, extra.Path, extra.From, binding.Prefix)
+			}
+			public = extra.From
+			rewritten[operationKey{extra.Method, public}] = true
+		}
+		unit.extras = append(unit.extras, compiledOperation{operationKey{extra.Method, public}, reg.serviceName, base, extra.Auth == extraAuthGateway, nil})
 	}
 	for _, rule := range rules {
 		from := operationKey{rule.From.Method, rule.From.Path}
@@ -1914,6 +1945,9 @@ func compileService(reg registration, binding serviceBinding, bindings upstreamB
 		unit.aliases[from] = aliasTarget{operationKey{from.method, rule.To.Path}, rule.To.ServiceName, options, true, false}
 	}
 	if err := checkAliasShapes(unit); err != nil {
+		return nil, err
+	}
+	if err := checkRewrittenExtras(unit, rewritten); err != nil {
 		return nil, err
 	}
 	for from, alias := range unit.aliases {
@@ -1961,15 +1995,12 @@ func rootSegments(unit *serviceUnit, bindings upstreamBindings) ([]string, error
 	}
 	routed := slices.Collect(maps.Keys(unit.native))
 	routed = append(routed, slices.Collect(maps.Keys(unit.aliases))...)
-	// A legacyOnly extra route is served under the legacy prefixes only, so
-	// its segment is not owned; it may still not be another service's.
-	var legacyOnly []string
+	// An extra route under the service's own legacy prefix claims nothing:
+	// the bindings already reserve that prefix for the service.
 	for _, extra := range unit.extras {
-		if extra.legacyOnly {
-			legacyOnly = append(legacyOnly, routePrefix(extra.key.path))
-			continue
+		if !unit.binding.underOwnLegacyPrefix(extra.key.path) {
+			routed = append(routed, extra.key)
 		}
-		routed = append(routed, extra.key)
 	}
 	slices.SortFunc(routed, compareOperationKeys)
 	for _, key := range routed {
@@ -1988,7 +2019,7 @@ func rootSegments(unit *serviceUnit, bindings upstreamBindings) ([]string, error
 	if len(sorted) > maxRootSegments {
 		return nil, fmt.Errorf("a service with the prefix / may own at most %d first path segments, not %d", maxRootSegments, len(sorted))
 	}
-	for _, segment := range slices.Concat(sorted, legacyOnly) {
+	for _, segment := range sorted {
 		if claim, taken := bindings.claims[segment]; taken {
 			err := fmt.Errorf("path segment %s collides with %s", segment, claim.reason)
 			if claim.service != "" && claim.service != unit.reg.serviceName {
@@ -2053,6 +2084,40 @@ func checkAliasShapes(unit *serviceUnit) error {
 			return fmt.Errorf("aliases %s %s and %s %s have the same path shape", other.method, other.path, from.method, from.path)
 		}
 		seen[shape] = from
+	}
+	return nil
+}
+
+// checkRewrittenExtras rejects an extra route with its own public path (From)
+// whose method and path shape is that of any operation, internal and
+// unselected ones included, alias or other extra route, as for aliases. An
+// extra route without one keeps today's rule: an operation of the same shape
+// keeps its path.
+func checkRewrittenExtras(unit *serviceUnit, rewritten map[operationKey]bool) error {
+	if len(rewritten) == 0 {
+		return nil
+	}
+	others := slices.Collect(maps.Keys(unit.native))
+	others = append(others, unit.denied...)
+	others = append(others, unit.passthrough...)
+	others = append(others, slices.Collect(maps.Keys(unit.aliases))...)
+	for _, extra := range unit.extras {
+		others = append(others, extra.key)
+	}
+	for _, key := range slices.SortedFunc(maps.Keys(rewritten), compareOperationKeys) {
+		shape := pathShape(key.path)
+		seen := false
+		for _, other := range others {
+			if other.method != key.method || pathShape(other.path) != shape {
+				continue
+			}
+			// The route itself is listed once among the extra routes.
+			if other == key && !seen && slices.ContainsFunc(unit.extras, func(e compiledOperation) bool { return e.key == key }) {
+				seen = true
+				continue
+			}
+			return fmt.Errorf("extra route %s %s has the same path shape as the route %s %s", key.method, key.path, other.method, other.path)
+		}
 	}
 	return nil
 }
@@ -2177,6 +2242,7 @@ func compile(regs []registration, bindings upstreamBindings, lastGood map[string
 		outcome.legacyPrefixes = binding.LegacyPrefixes
 		if unit := accepted[name]; unit != nil {
 			outcome.segments = unit.segments
+			outcome.extras = unit.extras
 		}
 		report.services[name] = outcome
 	}
@@ -2616,7 +2682,7 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 		if key.path == bindings.OpenAPI.YAMLPath || key.path == bindings.OpenAPI.JSONPath {
 			return out, &assemblyError{source.service, fmt.Errorf("OpenAPI endpoint conflicts with route %s %s", key.method, key.path)}
 		}
-		out.routes = append(out.routes, compiledOperation{key, source.service, source.path, source.protected, source.alias, false})
+		out.routes = append(out.routes, compiledOperation{key, source.service, source.path, source.protected, source.alias})
 		count(keyOwners[key], func(c *serviceCounts) { c.routes++ })
 		operationComponents := components
 		if source.visibility == visibilityUnlisted {
@@ -2728,9 +2794,6 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 	slices.SortFunc(out.extras, func(a, b compiledOperation) int { return compareOperationKeys(a.key, b.key) })
 	for _, extra := range out.extras {
 		fmt.Fprintf(hash, "extra %s %s => %s %s %v\n", extra.key.method, extra.key.path, extra.service, extra.path, extra.protected)
-		if extra.legacyOnly {
-			fmt.Fprintf(hash, "legacyOnly %s %s\n", extra.key.method, extra.key.path)
-		}
 	}
 	slices.SortFunc(out.denied, compareOperationKeys)
 	out.denied = slices.Compact(out.denied)

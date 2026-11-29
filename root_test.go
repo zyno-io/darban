@@ -745,15 +745,23 @@ func TestLegacyPrefixResponsesFollowTheirService(t *testing.T) {
 	}
 }
 
-// A legacyOnly extra route is served only under the legacy prefixes, and is
-// not a root segment.
-func TestLegacyOnlyExtraRoutes(t *testing.T) {
-	suite := serviceBinding{ExtraRoutes: []extraRoute{{Method: "GET", Path: "/healthz", Auth: extraAuthNone, LegacyOnly: true}}}
-	sales := serviceBinding{LegacyPrefixes: []string{"/shop"}, ExtraRoutes: []extraRoute{{Method: "GET", Path: "/status", Auth: extraAuthNone, LegacyOnly: true}}}
-	bindings := rootBindings(nil, suite, sales)
-	r := newRootRig(t, bindings, rootRegs()...)
-	if segments := r.h.status()["suite"].Segments; !slices.Equal(segments, []string{"/crm", "/forms", "/zrpc"}) {
-		t.Errorf("segments %v", segments)
+// An extra route's public path can differ from its upstream path. On a
+// root service, one under its own legacy prefix claims no root segment and is
+// served as written, ahead of the legacy prefix's mapping.
+func TestRewrittenExtraRoutes(t *testing.T) {
+	suite := serviceBinding{ExtraRoutes: []extraRoute{
+		{Method: "GET", Path: "/healthz", From: "/suite/healthz", Auth: extraAuthNone},
+		{Method: "GET", Path: "/whoami", From: "/suite/whoami", Auth: extraAuthGateway},
+	}}
+	sales := serviceBinding{ExtraRoutes: []extraRoute{
+		{Method: "GET", Path: "/internal/status", From: "/sales/status", Auth: extraAuthNone},
+		{Method: "GET", Path: "/files/{name}", From: "/sales/docs/{name}", Auth: extraAuthNone},
+	}}
+	r := newRootRig(t, rootBindings(nil, suite, sales), rootRegs()...)
+	status := r.h.status()["suite"]
+	if !slices.Equal(status.Segments, []string{"/crm", "/forms", "/zrpc"}) ||
+		!slices.Contains(status.ExtraRoutes, extraRouteStatus{"GET", "/suite/healthz", "/healthz"}) {
+		t.Errorf("status %+v", status)
 	}
 	for _, test := range []struct {
 		host, path string
@@ -761,33 +769,99 @@ func TestLegacyOnlyExtraRoutes(t *testing.T) {
 		sent       string
 	}{
 		{api, "/suite/healthz", http.StatusTeapot, "suite GET /healthz"},
-		{api, "/shop/status", http.StatusTeapot, "sales GET /status"},
+		{api, "/sales/status", http.StatusTeapot, "sales GET /internal/status"},
+		{api, "/sales/docs/a%20b", http.StatusTeapot, "sales GET /files/a%20b"},
 		{api, "/healthz", http.StatusNotFound, ""},
-		{api, "/sales/status", http.StatusNotFound, ""},
+		{api, "/sales/internal/status", http.StatusNotFound, ""},
+		{api, "/sales/files/a", http.StatusNotFound, ""},
 		{"suite.example.net", "/healthz", http.StatusNotFound, ""},
-		{api, "/suite/healthz/x", http.StatusNotFound, ""},
+		{"suite.example.net", "/suite/healthz", http.StatusNotFound, ""},
+		// The legacy prefix still maps every other path.
+		{api, "/suite/crm/contacts", http.StatusTeapot, "suite GET /crm/contacts"},
 	} {
 		if res := r.do("GET", test.host, test.path, nil); res.Code != test.code || r.sent() != test.sent {
 			t.Errorf("%s%s = %d %q", test.host, test.path, res.Code, r.sent())
 		}
 	}
-	if res := r.do("GET", api, "/suite/healthz", nil); res.Header().Get("Deprecation") != "true" {
-		t.Errorf("legacyOnly headers %v", res.Header())
+	// A route of its own is not deprecated, and the authorizer sees the
+	// public URL as sent.
+	res := r.do("GET", api, "/suite/whoami?x=1", nil)
+	if res.Code != http.StatusTeapot || r.sent() != "suite GET /whoami?x=1" || res.Header().Get("Deprecation") != "" ||
+		r.authorizer == nil || r.authorizer.Header.Get("X-Original-URI") != "/suite/whoami?x=1" {
+		t.Errorf("whoami = %d %q %v", res.Code, r.sent(), res.Header())
 	}
-	bindings = rootBindings(nil, withOrigin(suite), withOrigin(sales))
+
+	bindings := rootBindings(nil, withOrigin(suite), withOrigin(sales))
 	bindings.Authz = "http://authz.fixtures.svc.cluster.local:80"
 	var out bytes.Buffer
 	writeReport(&out, rootRegs(), bindings)
-	for _, line := range []string{"GET /suite/healthz suite extra auth=none legacyOnly -> proxy auth=none\n", "GET /shop/status sales extra auth=none legacyOnly -> proxy auth=none\n",
+	for _, line := range []string{"GET /suite/healthz suite extra auth=none upstream=/healthz -> proxy auth=none\n",
+		"GET /sales/docs/{name} sales extra auth=none upstream=/files/{name} -> proxy auth=none\n",
 		"  routing: prefix=/ segments=/crm,/forms,/zrpc legacyPrefixes=/suite\n"} {
 		if !strings.Contains(out.String(), line) {
 			t.Errorf("missing %q in\n%s", line, out.String())
 		}
 	}
-	// legacyOnly needs legacy prefixes.
-	plain := rootBindings(nil, serviceBinding{}, serviceBinding{ExtraRoutes: []extraRoute{{Method: "GET", Path: "/status", Auth: extraAuthNone, LegacyOnly: true}}})
-	plain.Authz = "http://authz.fixtures.svc.cluster.local:80"
-	if _, err := parseBindingsValue(plain); err == nil || !strings.Contains(err.Error(), "legacyOnly, which needs legacyPrefixes") {
-		t.Errorf("legacyOnly without legacy prefixes: %v", err)
+
+	// Without the legacy prefix, /suite is a segment the root service owns,
+	// which another service's prefix may not take.
+	plain := rootBindings(nil, withOrigin(suite), withOrigin(serviceBinding{}))
+	plain.Authz = bindings.Authz
+	plain.Services["suite"] = func(b serviceBinding) serviceBinding { b.LegacyPrefixes = nil; return b }(plain.Services["suite"])
+	_, report := compile(rootRegs(), plain, nil)
+	if outcome := report.services["suite"]; outcome.rejection != "" || !slices.Equal(outcome.segments, []string{"/crm", "/forms", "/suite", "/zrpc"}) {
+		t.Errorf("without legacy prefixes: %q %v", outcome.rejection, outcome.segments)
+	}
+	plain.Services["other"] = withOrigin(serviceBinding{Prefix: "/suite"})
+	_, report = compile(rootRegs(), plain, nil)
+	if rejection := report.services["suite"].rejection; !strings.Contains(rejection, "path segment /suite collides with the prefix of bindings.services.other") {
+		t.Errorf("collision without legacy prefixes: %q", rejection)
+	}
+}
+
+func TestRewrittenExtraRouteValidation(t *testing.T) {
+	base := rootBindings(nil, withOrigin(serviceBinding{}), withOrigin(serviceBinding{}))
+	base.Authz = "http://authz.fixtures.svc.cluster.local:80"
+	with := func(service string, extras ...extraRoute) upstreamBindings {
+		bindings := base
+		bindings.Services = maps.Clone(base.Services)
+		binding := bindings.Services[service]
+		binding.ExtraRoutes = extras
+		bindings.Services[service] = binding
+		return bindings
+	}
+	// A public path of its own collides with any route of the same shape.
+	regs := rootRegs()
+	regs[0].rewrites = `[{from: {method: GET, path: '/crm/moved/{id}'}, to: {serviceName: sales, path: '/items/{id}'}}]`
+	for name, test := range map[string]struct {
+		service string
+		extras  []extraRoute
+		want    string
+	}{
+		"operation": {"suite", []extraRoute{{Method: "GET", Path: "/x/{a}", From: "/crm/contacts/{a}", Auth: extraAuthNone}}, "has the same path shape as the route GET /crm/contacts/{id}"},
+		"alias":     {"suite", []extraRoute{{Method: "GET", Path: "/x/{a}", From: "/crm/people/{a}", Auth: extraAuthNone}}, "GET /crm/people/{id} has the same path shape as the route GET /crm/people/{a}"},
+		"rewrite":   {"suite", []extraRoute{{Method: "GET", Path: "/x/{a}", From: "/crm/moved/{a}", Auth: extraAuthNone}}, "GET /crm/moved/{id} has the same path shape as the route GET /crm/moved/{a}"},
+		"extra": {"suite", []extraRoute{{Method: "GET", Path: "/x", From: "/forms/x", Auth: extraAuthNone}, {Method: "GET", Path: "/forms/x", Auth: extraAuthNone}},
+			"has the same path shape as the route GET /forms/x"},
+		"outside the prefix": {"sales", []extraRoute{{Method: "GET", Path: "/x", From: "/shop/x", Auth: extraAuthNone}}, "outside the prefix /sales"},
+	} {
+		_, report := compile(regs, with(test.service, test.extras...), nil)
+		if rejection := report.services[test.service].rejection; !strings.Contains(rejection, test.want) {
+			t.Errorf("%s: rejection %q, want %q", name, rejection, test.want)
+		}
+	}
+	for name, extra := range map[string]extraRoute{
+		"parameter names": {Method: "GET", Path: "/x/{a}", From: "/sales/y/{b}", Auth: extraAuthNone},
+		"subtree":         {Method: "GET", Path: "/x/*", From: "/sales/y", Auth: extraAuthNone},
+		"not a path":      {Method: "GET", Path: "/x", From: "sales/y", Auth: extraAuthNone},
+	} {
+		if _, err := parseBindingsValue(with("sales", extra)); err == nil || !strings.Contains(err.Error(), "from ") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// An extra route without one keeps today's rule: an operation of the same
+	// shape keeps its path.
+	if _, report := compile(rootRegs(), with("suite", extraRoute{Method: "GET", Path: "/crm/contacts", Auth: extraAuthNone}), nil); report.services["suite"].rejection != "" {
+		t.Errorf("plain extra route: %q", report.services["suite"].rejection)
 	}
 }

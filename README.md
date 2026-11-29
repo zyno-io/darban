@@ -232,11 +232,22 @@ such as probes, static assets and event streams:
   end in `/*` for a subtree, which also matches the path without it.
 - `auth` is `gateway` (the authorizer decides, which needs `authz`) or
   `none` (the backend does). A `backendAuth` service takes only `none`.
-- `legacyOnly: true` serves the route only under the service's
-  `legacyPrefixes` (see [Root service and legacy prefixes](#root-service-and-legacy-prefixes)).
+- `from`, when set, is the route's public path, as a rewrite's `from.path`:
+  the full path, under the service's prefix or one of its legacy prefixes,
+  such as `{"method": "GET", "path": "/healthz", "from": "/suite/healthz"}`.
+  `path` stays the upstream path the request is sent to. Without `from`,
+  the public path is `path` with the mount mapped to the prefix, as before.
+  `from` is an operation path that ends in `/*` exactly when `path` does,
+  with the same parameter names, filled in by name as for aliases. The
+  authorizer's `X-Original-*` headers keep the public URL as sent.
 
 They use the same matcher and guards as operations. An operation of the same
-shape keeps its own policy. Unknown keys, two routes of one method and path
+shape keeps its own policy, except against a route with `from`: like an
+alias, it is rejected when it has the method and path shape of any
+operation (`internal` and unselected ones included), alias, rewrite or
+other extra route. `/status` lists each service's `extraRoutes` with their
+public `path` and `upstreamPath`, and `-report` adds `upstream=` to a route
+with `from`. Unknown keys, two routes of one method and path
 shape, and an invalid method, path or `auth` fail startup. They count as
 `routes` in `/status`, and never appear in the document. An extra route is
 served only while its service has an accepted contract.
@@ -369,10 +380,13 @@ prefix `/crm` keeps its URLs.
   it stays unready, so a rollout or scale-out stalls instead of serving
   without it; a pod that was ready stays ready. `-report` and
   `-check-contract` show the collision as the root's rejection.
-- An extra route with `legacyOnly: true` is served only under the service's
-  legacy prefixes, such as `/suite/healthz`, and is not one of a root
-  service's segments: `/healthz` returns `404`. It needs `legacyPrefixes`,
-  and `-report` lists it at its legacy paths.
+- An extra route whose public path (`from`) is under the service's own
+  legacy prefix, such as `/suite/healthz` for the upstream `/healthz`, claims
+  no root segment: the bindings already reserve the legacy prefix for the
+  service, and `/healthz` returns `404`. It is served as written, ahead of
+  the legacy prefix's mapping, and is not deprecated. If the legacy prefix
+  is later removed, `/suite` becomes one of the root service's segments,
+  which no other service's prefix may then take.
 
 `legacyPrefixes`, on any service, lists former prefixes. A request for
 `/suite/X` is served exactly as `/X`, the same path under the service's

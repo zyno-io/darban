@@ -170,16 +170,13 @@ func writeReport(w io.Writer, regs []registration, bindings upstreamBindings) (b
 			if extra.protected {
 				auth = extraAuthGateway
 			}
-			if !extra.legacyOnly {
-				lines = append(lines, fmt.Sprintf("%s %s %s extra auth=%s -> %s", extra.key.method, extra.key.path, name, auth, result))
-				continue
+			// A route whose public path is its own (from) names its upstream path.
+			upstream := ""
+			base, subtree := strings.CutSuffix(extra.path, "/*")
+			if public, _ := unit.binding.publicPath(base); subtree && public+"/*" != extra.key.path || !subtree && public != extra.key.path {
+				upstream = " upstream=" + extra.path
 			}
-			// A legacyOnly route is served at its paths under the legacy
-			// prefixes only.
-			for _, legacy := range unit.binding.LegacyPrefixes {
-				lines = append(lines, fmt.Sprintf("%s %s %s extra auth=%s legacyOnly -> %s", extra.key.method,
-					underLegacyPrefix(unit.binding, extra.key.path, legacy), name, auth, result))
-			}
+			lines = append(lines, fmt.Sprintf("%s %s %s extra auth=%s%s -> %s", extra.key.method, extra.key.path, name, auth, upstream, result))
 		}
 	}
 	// Lines sort by path: the second field, or the third of an ALIAS line.

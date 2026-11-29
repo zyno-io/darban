@@ -190,7 +190,7 @@ components:
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := compiledOperation{operationKey{"GET", "/observatory/sky/objects"}, "observatory", "/sky/objects", true, nil, false}
+	want := compiledOperation{operationKey{"GET", "/observatory/sky/objects"}, "observatory", "/sky/objects", true, nil}
 	if !reflect.DeepEqual(got.routes, []compiledOperation{want}) {
 		t.Fatalf("unexpected routes: %+v", got.routes)
 	}
