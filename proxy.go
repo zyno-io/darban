@@ -411,6 +411,15 @@ func rewriteServiceCookies(headers http.Header, binding serviceBinding) {
 				cookie.Path = binding.Prefix
 			}
 		}
+		// A root service owns its segments, not the host: a cookie for a path
+		// outside them is set once for each segment instead.
+		if binding.root() && strings.HasPrefix(cookie.Path, "/") && !slices.Contains(binding.segments, routePrefix(cookie.Path)) {
+			for _, segment := range binding.segments {
+				cookie.Path = segment
+				headers.Add("Set-Cookie", cookie.String())
+			}
+			continue
+		}
 		headers.Add("Set-Cookie", cookie.String())
 	}
 }

@@ -142,9 +142,13 @@ func (r *reconciler) classify(report *compileReport) {
 			outcome.state = stateServingLastGood
 		default:
 			outcome.state = stateNotInstalled
-			if _, bound := bindings.Services[name]; bound {
+			if binding, bound := bindings.Services[name]; bound {
 				outcome.state = stateClosed
-				reason += "; its prefix returns 503 until a good contract is seen"
+				if binding.root() {
+					reason += "; its legacy prefixes and hosts return 503, and its paths 404, until a good contract is seen"
+				} else {
+					reason += "; its prefix returns 503 until a good contract is seen"
+				}
 			}
 		}
 		if dropped := r.dropped[name]; dropped != "" {

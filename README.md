@@ -353,6 +353,8 @@ prefix `/crm` keeps its URLs.
   root segment. A disabled root service's segments return `503`.
 - A root service's legacy host serves its own segments at the same paths,
   `/X` for host `/X`, and `404` for any other path.
+- A root service's cookies stay within its segments: one whose path is
+  outside them, such as `Path=/`, is set once for each segment instead.
 
 `legacyPrefixes`, on any service, lists former prefixes. A request for
 `/suite/X` is served exactly as `/X`, the same path under the service's

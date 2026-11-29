@@ -149,8 +149,11 @@ type serviceBinding struct {
 	// one is served as the same path under the prefix, and announced as
 	// deprecated.
 	LegacyPrefixes []string `json:",omitempty"`
-	Mount          string
-	DebugOrigin    string
+	// segments are a served root service's first path segments, set when
+	// the snapshot is built, so its cookies stay within them.
+	segments    []string
+	Mount       string
+	DebugOrigin string
 	// Operations narrows the contract to the listed operations.
 	Operations []operationSelection
 	// ExtraRoutes are paths the service serves that its contract cannot
@@ -1915,24 +1918,36 @@ func compileService(reg registration, binding serviceBinding, bindings upstreamB
 // another service's prefix, and none may be reserved by the bindings.
 func rootSegments(unit *serviceUnit, bindings upstreamBindings) ([]string, error) {
 	segments := make(map[string]bool)
-	add := func(key operationKey) error {
+	// Routed paths are operation paths, so their first segment is a literal
+	// or a parameter. Denied and unselected ones are taken as written: any
+	// first segment without a template, such as items:batch, and / itself,
+	// which no route can reach, are fine.
+	add := func(key operationKey, routed bool) error {
 		segment := routePrefix(key.path)
-		if !pathSegment.MatchString(segment[1:]) || strings.Contains(segment, "{") {
+		switch {
+		case !routed && key.path == "/":
+			return nil
+		case strings.Contains(segment, "{") || routed && !pathSegment.MatchString(segment[1:]):
 			return fmt.Errorf("%s %s: a service with the prefix / needs a literal first path segment", key.method, key.path)
 		}
 		segments[segment] = true
 		return nil
 	}
-	keys := slices.Collect(maps.Keys(unit.native))
-	keys = append(keys, unit.denied...)
-	keys = append(keys, unit.passthrough...)
-	keys = append(keys, slices.Collect(maps.Keys(unit.aliases))...)
+	routed := slices.Collect(maps.Keys(unit.native))
+	routed = append(routed, slices.Collect(maps.Keys(unit.aliases))...)
 	for _, extra := range unit.extras {
-		keys = append(keys, extra.key)
+		routed = append(routed, extra.key)
 	}
-	slices.SortFunc(keys, compareOperationKeys)
-	for _, key := range keys {
-		if err := add(key); err != nil {
+	slices.SortFunc(routed, compareOperationKeys)
+	for _, key := range routed {
+		if err := add(key, unit.native[key].visibility != visibilityInternal); err != nil {
+			return nil, err
+		}
+	}
+	written := append(slices.Clone(unit.denied), unit.passthrough...)
+	slices.SortFunc(written, compareOperationKeys)
+	for _, key := range written {
+		if err := add(key, false); err != nil {
 			return nil, err
 		}
 	}
@@ -2637,6 +2652,10 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 	for _, name := range out.contractServices {
 		binding := units[name].binding
 		fmt.Fprintf(hash, "upstream %s %s %s %s %s enabled=%v\n", name, binding.Origin, binding.Prefix, binding.Mount, binding.DebugOrigin, binding.enabled())
+		// A disabled root service closes its segments without routing them.
+		if binding.root() {
+			fmt.Fprintf(hash, "segments %s %v\n", name, units[name].segments)
+		}
 	}
 	for _, route := range out.routes {
 		fmt.Fprintf(hash, "%s %s => %s %s %v\n", route.key.method, route.key.path, route.service, route.path, route.protected)

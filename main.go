@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -279,6 +280,13 @@ func (g *gateway) build(compiled candidate) *snapshot {
 		active.owners = make(map[string]string, len(compiled.services))
 	}
 	for name, binding := range compiled.services {
+		if binding.root() {
+			for _, segment := range slices.Sorted(maps.Keys(active.owners)) {
+				if active.owners[segment] == name {
+					binding.segments = append(binding.segments, segment)
+				}
+			}
+		}
 		active.proxies[name] = g.newServiceProxy(binding)
 		if !binding.root() {
 			active.owners[binding.Prefix] = name
@@ -359,7 +367,7 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 			writeStatus(w, http.StatusServiceUnavailable)
 			return
 		}
-		if !active.unserved[prefix] && active.owners[prefix] != active.root {
+		if active.owners[prefix] != active.root {
 			writeStatus(w, http.StatusNotFound)
 			return
 		}
@@ -461,7 +469,7 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 	}
 	if legacyNamed != "" {
 		service := active.legacyPrefixes[legacyNamed]
-		g.announceLegacyPrefix(w, service, active.services[service], legacyNamed, registered, path)
+		g.announceLegacyPrefix(w, service, active.services[service], legacyNamed, registered, r.URL.EscapedPath())
 	}
 	proxy := active.proxies[registered.service]
 	upstreamMethod := ""

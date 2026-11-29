@@ -63,7 +63,11 @@ func writeReport(w io.Writer, regs []registration, bindings upstreamBindings) (b
 			if unit := report.accepted[name]; unit != nil {
 				segments = unit.segments
 			}
-			fmt.Fprintf(w, "  routing: prefix=%s segments=%s legacyPrefixes=%s\n", binding.Prefix, listOrDash(segments), listOrDash(binding.LegacyPrefixes))
+			prefix := binding.Prefix
+			if prefix == "" {
+				prefix = "/" + name
+			}
+			fmt.Fprintf(w, "  routing: prefix=%s segments=%s legacyPrefixes=%s\n", prefix, listOrDash(segments), listOrDash(binding.LegacyPrefixes))
 		}
 		if outcome.rejection != "" {
 			fmt.Fprintf(w, "  rejected: %s\n", oneLine(outcome.rejection))
@@ -117,8 +121,9 @@ func writeReport(w io.Writer, regs []registration, bindings upstreamBindings) (b
 				}
 				key := operationKey{strings.ToUpper(method), public}
 				_, documented := document.Paths[public][method]
+				// A root service without a contract has no segments to close.
 				_, bound := bindings.Services[name]
-				result := reportOutcome(key, accepted, bound, table, compiled.services)
+				result := reportOutcome(key, accepted, bound && !binding.root(), table, compiled.services)
 				if disabled {
 					result = "503 disabled"
 				}

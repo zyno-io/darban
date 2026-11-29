@@ -388,3 +388,75 @@ func TestReportShowsRootRouting(t *testing.T) {
 		t.Errorf("routing lines:\n%s", out.String())
 	}
 }
+
+func TestRootReviewFixes(t *testing.T) {
+	// A root service's cookies stay within its segments.
+	headers := http.Header{"Set-Cookie": {"session=1; Path=/", "toss=1; Path=/sales", "kept=1; Path=/crm/x"}}
+	rewriteServiceCookies(headers, serviceBinding{Prefix: "/", segments: []string{"/crm", "/forms"}})
+	want := []string{"session=1; Path=/crm", "session=1; Path=/forms", "toss=1; Path=/crm", "toss=1; Path=/forms", "kept=1; Path=/crm/x"}
+	if got := headers.Values("Set-Cookie"); !slices.Equal(got, want) {
+		t.Errorf("cookies %q, want %q", got, want)
+	}
+
+	// The legacy-prefix link is escaped, so a path cannot add a link.
+	r := newRootRig(t, rootBindings(nil, serviceBinding{}, serviceBinding{}), rootRegs()...)
+	req := httptest.NewRequest("GET", "/suite/forms/x", nil)
+	req.RequestURI = `/suite/forms/a>,<https:evil>;rel="successor-version"`
+	req.URL.Path = `/suite/forms/a>,<https:evil>;rel="successor-version"`
+	req.Host = api
+	res := httptest.NewRecorder()
+	r.h.g.serve(r.h.active.Load(), res, req)
+	if link := res.Header().Get("Link"); res.Code != http.StatusTeapot || strings.Count(link, "<") != 1 || strings.Contains(link, "evil>") {
+		t.Errorf("link %d %q", res.Code, link)
+	}
+
+	// The root's legacy host answers 404 for another service's closed prefix.
+	bindings := rootBindings(nil, serviceBinding{}, serviceBinding{})
+	bindings.Services["billing"] = serviceBinding{Prefix: "/billing", LegacyPrefixes: []string{"/pay"}}
+	closed := newRootRig(t, bindings, rootRegs()...)
+	for _, path := range []string{"/billing/x", "/pay/x"} {
+		if res := closed.do("GET", "suite.example.net", path, nil); res.Code != http.StatusNotFound {
+			t.Errorf("legacy host %s = %d", path, res.Code)
+		}
+		if res := closed.do("GET", api, path, nil); res.Code != http.StatusServiceUnavailable {
+			t.Errorf("canonical %s = %d", path, res.Code)
+		}
+	}
+
+	// Internal or unselected operations at / or with a literal such as
+	// items:batch do not stop a root contract.
+	contract := strings.Replace(rootContract, "components:\n", "  /:\n    get:\n      x-darban-visibility: internal\n  /items:batch:\n    post:\n      x-darban-visibility: internal\ncomponents:\n", 1)
+	bindings = rootBindings(nil, withOrigin(serviceBinding{}), withOrigin(serviceBinding{}))
+	_, report := compile([]registration{{serviceName: "suite", openAPI: contract, rewrites: "[]"}}, bindings, nil)
+	if outcome := report.services["suite"]; outcome.rejection != "" || !slices.Contains(outcome.segments, "/items:batch") {
+		t.Errorf("root contract: %q %v", outcome.rejection, outcome.segments)
+	}
+
+	// A disabled root whose segments change gets a new revision.
+	disabled := rootBindings(nil, withOrigin(serviceBinding{Enabled: new(false)}), withOrigin(serviceBinding{}))
+	first, _ := compile(rootRegs(), disabled, nil)
+	more := rootRegs()
+	more[0].openAPI = strings.Replace(rootContract, "components:\n", strings.TrimPrefix(anonymousContract("/newseg/x", "newseg"), "openapi: 3.1.0\npaths:\n")+"components:\n", 1)
+	second, _ := compile(more, disabled, nil)
+	if first.revision == second.revision || !slices.Contains(second.unserved, "/newseg") {
+		t.Errorf("disabled root revision unchanged or segment open: %v", second.unserved)
+	}
+
+	// A rejected root without a last good contract is reported as 404, and
+	// a legacy prefix's routing line names the default prefix.
+	bindings = rootBindings(nil, withOrigin(serviceBinding{}), withOrigin(serviceBinding{}))
+	bindings.Authz = "http://authz.fixtures.svc.cluster.local:80"
+	bad := rootRegs()
+	bad[0].openAPI = strings.Replace(rootContract, "components:\n", strings.TrimPrefix(anonymousContract("/sales/x", "hijack"), "openapi: 3.1.0\npaths:\n")+"components:\n", 1)
+	shop := withOrigin(serviceBinding{LegacyPrefixes: []string{"/store"}})
+	bindings.Services["shop"] = shop
+	var out bytes.Buffer
+	if _, err := writeReport(&out, bad, bindings); err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{"GET /crm/contacts suite public documented=no -> 404 unmatched\n", "  routing: prefix=/shop segments=- legacyPrefixes=/store\n"} {
+		if !strings.Contains(out.String(), line) {
+			t.Errorf("missing %q in\n%s", line, out.String())
+		}
+	}
+}
