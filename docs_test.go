@@ -542,7 +542,7 @@ paths:
 	// also has a tag that would read the same in its group.
 	_, document := compose(t, bindings,
 		registration{serviceName: "a", rewrites: "[]", openAPI: contract("listA", "[main, admin]", "  - {name: admin, x-displayName: Administration}")},
-		registration{serviceName: "b", rewrites: "[]", openAPI: contract("listB", "[main, admin, administration]", "")},
+		registration{serviceName: "b", rewrites: "[]", openAPI: contract("listB", "[main, admin, Administration]", "")},
 	)
 	names := make(map[string]any)
 	for _, tag := range document.Tags {
@@ -551,7 +551,7 @@ paths:
 	if names["admin"] != "Administration" {
 		t.Errorf("the chosen name was lost: %v", names)
 	}
-	if names["administration"] != "administration" {
+	if names["Administration"] != "Administration" {
 		t.Errorf("the derived name should yield: %v", names)
 	}
 }
