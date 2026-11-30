@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -42,6 +43,9 @@ type registration struct {
 	local     bool
 }
 
+// rewriteRule is a spec.rewrites entry: an alias, under the owner's prefix,
+// of an operation of any service with the same method. Both paths are
+// operation paths with the same parameter names.
 type rewriteRule struct {
 	From struct {
 		Method string `json:"method"`
@@ -51,6 +55,85 @@ type rewriteRule struct {
 		ServiceName string `json:"serviceName"`
 		Path        string `json:"path"`
 	} `json:"to"`
+	Visibility string `json:"visibility,omitempty"`
+	Deprecated bool   `json:"deprecated,omitempty"`
+	Sunset     string `json:"sunset,omitempty"`
+}
+
+// operationAlias is an x-darban-aliases entry: an alias of the operation, in
+// its own service, at the prefix followed by path.
+type operationAlias struct {
+	Path       string `json:"path"`
+	Visibility string `json:"visibility,omitempty"`
+	Deprecated bool   `json:"deprecated,omitempty"`
+	Sunset     string `json:"sunset,omitempty"`
+}
+
+const aliasesExtension = "x-darban-aliases"
+
+// aliasOptions say how an alias is published and what its responses announce.
+type aliasOptions struct {
+	// visibility is public or unlisted.
+	visibility operationVisibility
+	deprecated bool
+	// sunset is zero when unset.
+	sunset time.Time
+}
+
+// parseAliasOptions validates an alias's visibility (unlisted by default) and
+// its sunset, an RFC 3339 timestamp or an HTTP-date.
+func parseAliasOptions(visibility string, deprecated bool, sunset string) (aliasOptions, error) {
+	options := aliasOptions{visibility: visibilityUnlisted, deprecated: deprecated}
+	switch operationVisibility(visibility) {
+	case "", visibilityUnlisted:
+	case visibilityPublic:
+		options.visibility = visibilityPublic
+	default:
+		return options, fmt.Errorf("alias visibility must be public or unlisted, not %q", visibility)
+	}
+	if sunset != "" {
+		when, err := time.Parse(time.RFC3339, sunset)
+		if err != nil {
+			if when, err = http.ParseTime(sunset); err != nil {
+				return options, fmt.Errorf("alias sunset %q must be an RFC 3339 timestamp or an HTTP-date", sunset)
+			}
+		}
+		options.sunset = when.UTC().Truncate(time.Second)
+	}
+	return options, nil
+}
+
+// templateParameters returns the sorted parameter names of an operation path.
+func templateParameters(path string) []string {
+	var names []string
+	for _, segment := range strings.Split(path, "/") {
+		if parameterSegment(segment) {
+			names = append(names, strings.Trim(segment, "{}"))
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// readAliases reads an operation's x-darban-aliases: a list of objects with a
+// path and optional visibility, deprecated and sunset, and nothing else.
+func readAliases(op map[string]any) ([]operationAlias, error) {
+	value, exists := op[aliasesExtension]
+	if !exists {
+		return nil, nil
+	}
+	if _, isList := value.([]any); !isList {
+		return nil, fmt.Errorf("%s must be a list", aliasesExtension)
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	var aliases []operationAlias
+	if err := decodeJSON(raw, aliasesExtension, &aliases); err != nil {
+		return nil, err
+	}
+	return aliases, nil
 }
 
 // serviceBinding is a service's settings. A discovered contract supplies the
@@ -498,6 +581,8 @@ type sourceOperation struct {
 	doc          map[string]any
 	requirements securityRequirements
 	source       *sourceDoc
+	// alias is set when the operation is published at an alias.
+	alias *routeAlias
 }
 
 type compiledOperation struct {
@@ -507,6 +592,8 @@ type compiledOperation struct {
 	path string
 	// protected reports that the gateway authorizes the operation.
 	protected bool
+	// alias is set for a route that is an alias.
+	alias *routeAlias
 }
 
 // serviceCounts is what the assembled snapshot does with one service's
@@ -745,6 +832,8 @@ func importValue(value any, names bool, service string, source sourceDoc, out ma
 	switch item := value.(type) {
 	case map[string]any:
 		copy := make(map[string]any, len(item))
+		// hidden lists the properties dropped from the document.
+		var hidden []string
 		for _, key := range slices.Sorted(maps.Keys(item)) {
 			val := item[key]
 			if names {
@@ -756,6 +845,46 @@ func importValue(value any, names bool, service string, source sourceDoc, out ma
 				continue
 			}
 			switch key {
+			case visibilityExtension:
+				// The marker decides publication; it is never published. A hidden
+				// property is dropped before it is imported, so a hidden marker
+				// reached here is on a schema the document would publish, which
+				// fails closed.
+				text, ok := val.(string)
+				if !ok || !operationVisibility(text).valid() {
+					return nil, fmt.Errorf("%s must be public, unlisted, or internal", visibilityExtension)
+				}
+				if _, unlisted := out[unlistedOutput]; !unlisted && operationVisibility(text) != visibilityPublic {
+					return nil, fmt.Errorf("%s: %s hides only a property's schema; this schema is published elsewhere", visibilityExtension, text)
+				}
+				continue
+			case "properties":
+				properties, isMap := val.(map[string]any)
+				if !isMap {
+					expanded, err := importValue(val, false, service, source, out)
+					if err != nil {
+						return nil, err
+					}
+					copy[key] = expanded
+					continue
+				}
+				visible := make(map[string]any, len(properties))
+				for _, name := range slices.Sorted(maps.Keys(properties)) {
+					drop, err := hiddenSchema(properties[name], source)
+					if err != nil {
+						return nil, fmt.Errorf("property %q: %w", name, err)
+					}
+					if drop {
+						hidden = append(hidden, name)
+					} else {
+						visible[name] = properties[name]
+					}
+				}
+				expanded, err := importValue(visible, true, service, source, out)
+				if err != nil {
+					return nil, err
+				}
+				copy[key] = expanded
 			case "$ref":
 				ref, _ := val.(string)
 				parts := strings.Split(ref, "/")
@@ -802,6 +931,11 @@ func importValue(value any, names bool, service string, source sourceDoc, out ma
 			}
 		}
 		if !names {
+			if err := publishHidden(item, copy, hidden, source); err != nil {
+				return nil, err
+			}
+		}
+		if !names {
 			// A discriminator without a full mapping infers each oneOf or anyOf
 			// schema's name. Map them, since importing renames them.
 			var candidates []string
@@ -833,6 +967,325 @@ func importValue(value any, names bool, service string, source sourceDoc, out ma
 	default:
 		return value, nil
 	}
+}
+
+// unlistedOutput marks the component map of unlisted operations, which is
+// checked but never published, so hidden schemas may be imported into it.
+const unlistedOutput = "\x00unlisted"
+
+// schemaChain returns a schema and the schemas it stands for: the component
+// schema a $ref names, and the single $ref of an allOf wrapper, followed to
+// the end and without cycles.
+func schemaChain(value any, source sourceDoc) []map[string]any {
+	var chain []map[string]any
+	seen := make(map[string]bool)
+	for schema, _ := value.(map[string]any); schema != nil; {
+		chain = append(chain, schema)
+		ref, _ := schema["$ref"].(string)
+		if parts, _ := schema["allOf"].([]any); ref == "" && len(parts) == 1 {
+			ref, _ = parts[0].(map[string]any)["$ref"].(string)
+		}
+		name, found := strings.CutPrefix(ref, "#/components/schemas/")
+		if !found || seen[name] {
+			break
+		}
+		seen[name] = true
+		schema, _ = source.Components["schemas"][name].(map[string]any)
+	}
+	return chain
+}
+
+// hiddenSchema reports whether a property's schema is marked
+// x-darban-visibility unlisted or internal: itself, or a schema it stands for
+// through references and single-reference allOf wrappers. Such a property is
+// not published.
+func hiddenSchema(value any, source sourceDoc) (bool, error) {
+	hidden := false
+	for _, schema := range schemaChain(value, source) {
+		marker, marked := schema[visibilityExtension]
+		if !marked {
+			continue
+		}
+		text, ok := marker.(string)
+		if !ok || !operationVisibility(text).valid() {
+			return false, fmt.Errorf("%s must be public, unlisted, or internal", visibilityExtension)
+		}
+		hidden = hidden || operationVisibility(text) != visibilityPublic
+	}
+	return hidden, nil
+}
+
+// sameInstance are the keywords whose subschemas describe the same object as
+// the schema itself, so a property hidden in one is hidden in all of them.
+var sameInstance = []string{"allOf", "oneOf", "anyOf", "not", "if", "then", "else"}
+
+// subschemas returns a keyword's subschemas: a list's, or a single one.
+func subschemas(value any) []any {
+	if list, ok := value.([]any); ok {
+		return list
+	}
+	if value == nil {
+		return nil
+	}
+	return []any{value}
+}
+
+// hiddenNames returns the hidden properties of a schema: its own, those of
+// the schemas it stands for, and those of its subschemas that describe the
+// same object (see sameInstance).
+func hiddenNames(value any, source sourceDoc, seen map[string]bool) (map[string]bool, error) {
+	names := make(map[string]bool)
+	for _, schema := range schemaChain(value, source) {
+		properties, _ := schema["properties"].(map[string]any)
+		for name, property := range properties {
+			hidden, err := hiddenSchema(property, source)
+			if err != nil {
+				return nil, err
+			}
+			if hidden {
+				names[name] = true
+			}
+		}
+		for _, keyword := range sameInstance {
+			for _, part := range subschemas(schema[keyword]) {
+				ref, _ := part.(map[string]any)["$ref"].(string)
+				if ref != "" {
+					if seen[ref] {
+						continue
+					}
+					seen[ref] = true
+				}
+				more, err := hiddenNames(part, source, seen)
+				if err != nil {
+					return nil, err
+				}
+				maps.Copy(names, more)
+			}
+		}
+	}
+	return names, nil
+}
+
+// containsHidden reports whether a schema has a hidden property at any
+// depth, so that an example or default of it would publish its value.
+func containsHidden(value any, source sourceDoc, seen map[string]bool) (bool, error) {
+	for _, schema := range schemaChain(value, source) {
+		var parts []any
+		properties, _ := schema["properties"].(map[string]any)
+		for _, property := range properties {
+			hidden, err := hiddenSchema(property, source)
+			if err != nil || hidden {
+				return hidden, err
+			}
+			parts = append(parts, property)
+		}
+		for _, keyword := range []string{"patternProperties", "dependentSchemas", "$defs"} {
+			named, _ := schema[keyword].(map[string]any)
+			for _, part := range named {
+				parts = append(parts, part)
+			}
+		}
+		for _, keyword := range append([]string{"items", "prefixItems", "additionalProperties", "unevaluatedProperties", "contains"}, sameInstance...) {
+			parts = append(parts, subschemas(schema[keyword])...)
+		}
+		for _, part := range parts {
+			ref, _ := part.(map[string]any)["$ref"].(string)
+			if ref != "" {
+				if seen[ref] {
+					continue
+				}
+				seen[ref] = true
+			}
+			if hidden, err := containsHidden(part, source, seen); err != nil || hidden {
+				return hidden, err
+			}
+		}
+	}
+	return false, nil
+}
+
+// hiddenMention returns a hidden name a schema still refers to by name:
+// required, dependentRequired, dependentSchemas, propertyNames.enum or its
+// discriminator's propertyName.
+func hiddenMention(schema map[string]any, names map[string]bool) string {
+	listed := func(value any) string {
+		list, _ := value.([]any)
+		for _, item := range list {
+			if text, ok := item.(string); ok && names[text] {
+				return text
+			}
+		}
+		return ""
+	}
+	if name := listed(schema["required"]); name != "" {
+		return name
+	}
+	for _, keyword := range []string{"dependentRequired", "dependentSchemas"} {
+		named, _ := schema[keyword].(map[string]any)
+		for key, value := range named {
+			if names[key] {
+				return key
+			}
+			if name := listed(value); keyword == "dependentRequired" && name != "" {
+				return name
+			}
+		}
+	}
+	if propertyNames, ok := schema["propertyNames"].(map[string]any); ok {
+		if name := listed(propertyNames["enum"]); name != "" {
+			return name
+		}
+	}
+	if discriminator, ok := schema["discriminator"].(map[string]any); ok {
+		if name, _ := discriminator["propertyName"].(string); names[name] {
+			return name
+		}
+	}
+	return ""
+}
+
+// stripHidden removes hidden names from an imported schema's required,
+// dependentRequired, dependentSchemas and propertyNames.enum.
+func stripHidden(schema map[string]any, names map[string]bool) {
+	unlisted := func(value any) any {
+		list, ok := value.([]any)
+		if !ok {
+			return value
+		}
+		return slices.DeleteFunc(list, func(item any) bool {
+			text, ok := item.(string)
+			return ok && names[text]
+		})
+	}
+	if _, ok := schema["required"]; ok {
+		schema["required"] = unlisted(schema["required"])
+	}
+	for _, keyword := range []string{"dependentRequired", "dependentSchemas"} {
+		named, _ := schema[keyword].(map[string]any)
+		for key := range named {
+			if names[key] {
+				delete(named, key)
+			} else if keyword == "dependentRequired" {
+				named[key] = unlisted(named[key])
+			}
+		}
+	}
+	if propertyNames, ok := schema["propertyNames"].(map[string]any); ok {
+		if _, ok := propertyNames["enum"]; ok {
+			propertyNames["enum"] = unlisted(propertyNames["enum"])
+		}
+	}
+}
+
+// scrubHidden removes the hidden names from an imported schema and from its
+// inline subschemas of the same object, at any depth. A referenced one cannot
+// change for this use alone, so one that still names a hidden property, like
+// a discriminator on one, rejects the contract.
+func scrubHidden(source, imported map[string]any, names map[string]bool, doc sourceDoc, seen map[string]bool) error {
+	if _, reference := source["$ref"]; reference {
+		// The referenced schema removes its own hidden names when it is
+		// imported; only those hidden around it are a problem.
+		ref, _ := source["$ref"].(string)
+		if seen[ref] {
+			return nil
+		}
+		seen[ref] = true
+		chain := schemaChain(source, doc)
+		own, err := hiddenNames(chain[len(chain)-1], doc, make(map[string]bool))
+		if err != nil {
+			return err
+		}
+		outside := make(map[string]bool, len(names))
+		for name := range names {
+			if !own[name] {
+				outside[name] = true
+			}
+		}
+		if len(outside) == 0 {
+			return nil
+		}
+		for _, schema := range chain[1:] {
+			if name := hiddenMention(schema, outside); name != "" {
+				return fmt.Errorf("a referenced schema refers to the hidden property %q", name)
+			}
+		}
+		return scrubHidden(chain[len(chain)-1], nil, outside, doc, seen)
+	}
+	if imported != nil {
+		stripHidden(imported, names)
+	}
+	check := source
+	if imported != nil {
+		check = imported
+	}
+	if name := hiddenMention(check, names); name != "" {
+		return fmt.Errorf("the schema refers to the hidden property %q", name)
+	}
+	for _, keyword := range sameInstance {
+		sourceParts := subschemas(source[keyword])
+		var importedParts []any
+		if imported != nil {
+			importedParts = subschemas(imported[keyword])
+		}
+		for i, part := range sourceParts {
+			sourcePart, _ := part.(map[string]any)
+			var importedPart map[string]any
+			if i < len(importedParts) {
+				importedPart, _ = importedParts[i].(map[string]any)
+			}
+			if sourcePart == nil {
+				continue
+			}
+			if err := scrubHidden(sourcePart, importedPart, names, doc, seen); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// publishHidden removes hidden property names from what refers to them in
+// an imported schema or media type (see scrubHidden), and from a media
+// type's encoding. A schema with a hidden property at any depth cannot carry
+// an example or default, nor can a media type, parameter or header whose
+// schema has one, since those publish the hidden values.
+func publishHidden(source, imported map[string]any, own []string, doc sourceDoc) error {
+	if schema, ok := source["schema"]; ok {
+		_, example := source["example"]
+		_, examples := source["examples"]
+		if example || examples {
+			if hidden, err := containsHidden(schema, doc, make(map[string]bool)); err != nil || hidden {
+				return cmp.Or(err, errors.New("an example of a schema with hidden properties would publish them"))
+			}
+		}
+		if encoding, ok := imported["encoding"].(map[string]any); ok {
+			hidden, err := hiddenNames(schema, doc, make(map[string]bool))
+			if err != nil {
+				return err
+			}
+			for name := range hidden {
+				delete(encoding, name)
+			}
+		}
+	}
+	for _, keyword := range []string{"example", "examples", "default"} {
+		if _, present := source[keyword]; present {
+			if hidden, err := containsHidden(source, doc, make(map[string]bool)); err != nil || hidden {
+				return cmp.Or(err, fmt.Errorf("the %s of a schema with hidden properties would publish them", keyword))
+			}
+		}
+	}
+	names, err := hiddenNames(source, doc, make(map[string]bool))
+	if err != nil {
+		return err
+	}
+	for _, name := range own {
+		names[name] = true
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	return scrubHidden(source, imported, names, doc, make(map[string]bool))
 }
 
 // discriminatorObject returns a Discriminator Object: a string propertyName,
@@ -1003,7 +1456,9 @@ func parseOpenAPI(openAPI string) (sourceDoc, error) {
 // key: the routable ones in native, the internal ones in denied, and in
 // passthrough those the binding's operations leave unselected, so a selected
 // template cannot capture their paths.
-func readOperations(service string, source sourceDoc, binding serviceBinding, fallback operationVisibility, bindings upstreamBindings, native map[operationKey]sourceOperation, denied, passthrough *[]operationKey) error {
+//
+// aliases collects each operation's x-darban-aliases, under the prefix.
+func readOperations(service string, source sourceDoc, binding serviceBinding, fallback operationVisibility, bindings upstreamBindings, native map[operationKey]sourceOperation, aliases map[operationKey]aliasTarget, denied, passthrough *[]operationKey) error {
 	selected := make(map[operationKey]bool, len(binding.Operations))
 	for _, operation := range binding.Operations {
 		key := operationKey{operation.Method, operation.Path}
@@ -1049,6 +1504,27 @@ func readOperations(service string, source sourceDoc, binding serviceBinding, fa
 					return fmt.Errorf("%s %s and %s %s have the same path shape", key, other, key, path)
 				}
 				shapes[shape] = path
+			}
+			declared, err := readAliases(op)
+			if err != nil {
+				return fmt.Errorf("%s %s: %w", key, path, err)
+			}
+			if len(declared) > 0 && !mapped {
+				return fmt.Errorf("%s %s: %s needs an operation path under the mount", key, path, aliasesExtension)
+			}
+			for _, alias := range declared {
+				if !templatePath(alias.Path) || !slices.Equal(templateParameters(alias.Path), templateParameters(path)) {
+					return fmt.Errorf("%s %s: alias path %q must be an operation path with the operation's parameter names", key, path, alias.Path)
+				}
+				options, err := parseAliasOptions(alias.Visibility, alias.Deprecated, alias.Sunset)
+				if err != nil {
+					return fmt.Errorf("%s %s: %w", key, path, err)
+				}
+				from := operationKey{strings.ToUpper(key), binding.Prefix + alias.Path}
+				if _, exists := aliases[from]; exists {
+					return fmt.Errorf("duplicate alias %s %s", from.method, from.path)
+				}
+				aliases[from] = aliasTarget{key: operationKey{strings.ToUpper(key), path}, service: service, aliasOptions: options, unselected: excluded}
 			}
 			if excluded {
 				// Like an internal operation, an unselected one counts as written,
@@ -1097,7 +1573,7 @@ func readOperations(service string, source sourceDoc, binding serviceBinding, fa
 			}
 			for field, val := range op {
 				switch field {
-				case "servers", "security", "operationId", visibilityExtension, policyExtension:
+				case "servers", "security", "operationId", visibilityExtension, policyExtension, aliasesExtension:
 				default:
 					if !slices.ContainsFunc(bindings.OpenAPI.OmitOperationExtensionPrefixes, func(prefix string) bool {
 						return strings.HasPrefix(field, prefix)
@@ -1130,12 +1606,30 @@ func readOperations(service string, source sourceDoc, binding serviceBinding, fa
 	return nil
 }
 
-// aliasTarget is a rewrite destination. key.path is the target's upstream
-// path; assemble maps it to a public path with the binding the target is
-// actually served with.
+// aliasTarget is an alias destination, from spec.rewrites (rewrite) or from
+// an operation's x-darban-aliases. key.path is the target's upstream path;
+// assemble maps it to a public path with the binding the target is actually
+// served with.
 type aliasTarget struct {
 	key     operationKey
 	service string
+	aliasOptions
+	rewrite bool
+	// unselected marks an alias of an operation the binding's operations
+	// leave out. It is refused like that operation.
+	unselected bool
+}
+
+// routeAlias describes a routed alias: its owner's service and its public
+// template, the canonical public template it stands for, and what its
+// responses announce. derived marks the OPTIONS alias that follows an alias
+// whose target has an OPTIONS operation.
+type routeAlias struct {
+	owner     string
+	key       operationKey
+	successor string
+	aliasOptions
+	rewrite, derived bool
 }
 
 // serviceUnit is one service's contract after per-service validation. It is
@@ -1150,9 +1644,12 @@ type serviceUnit struct {
 	openAPIDigest [sha256.Size]byte
 	native        map[operationKey]sourceOperation
 	aliases       map[operationKey]aliasTarget
-	denied        []operationKey
-	passthrough   []operationKey
-	extras        []compiledOperation
+	// unselectedAliases are the aliases of operations the binding's
+	// operations leave out, refused like them, for the report.
+	unselectedAliases map[operationKey]aliasTarget
+	denied            []operationKey
+	passthrough       []operationKey
+	extras            []compiledOperation
 }
 
 const (
@@ -1243,7 +1740,7 @@ func compileService(reg registration, binding serviceBinding, bindings upstreamB
 		native:        make(map[operationKey]sourceOperation),
 		aliases:       make(map[operationKey]aliasTarget),
 	}
-	if err := readOperations(reg.serviceName, source, binding, fallback, bindings, unit.native, &unit.denied, &unit.passthrough); err != nil {
+	if err := readOperations(reg.serviceName, source, binding, fallback, bindings, unit.native, unit.aliases, &unit.denied, &unit.passthrough); err != nil {
 		return nil, err
 	}
 	if !binding.published() {
@@ -1260,23 +1757,96 @@ func compileService(reg registration, binding serviceBinding, bindings upstreamB
 		if subtree {
 			public, base = public+"/*", base+"/*"
 		}
-		unit.extras = append(unit.extras, compiledOperation{operationKey{extra.Method, public}, reg.serviceName, base, extra.Auth == extraAuthGateway})
+		unit.extras = append(unit.extras, compiledOperation{operationKey{extra.Method, public}, reg.serviceName, base, extra.Auth == extraAuthGateway, nil})
 	}
 	for _, rule := range rules {
 		from := operationKey{rule.From.Method, rule.From.Path}
 		// A rewrite into a service that is not served, or not known at all, is
 		// denied when the units are assembled. Rejecting it here would let one
 		// service's contract deletion take another service offline.
-		if !serviceName.MatchString(rule.To.ServiceName) || !literalPath.MatchString(rule.To.Path) || !strings.HasPrefix(from.path, binding.Prefix+"/") ||
-			!literalPath.MatchString(from.path) {
+		if !serviceName.MatchString(rule.To.ServiceName) || !templatePath(rule.To.Path) || !strings.HasPrefix(from.path, binding.Prefix+"/") ||
+			!templatePath(from.path) {
 			return nil, errors.New("rewrite outside its registered service bindings")
 		}
-		if _, exists := unit.aliases[from]; exists {
-			return nil, fmt.Errorf("duplicate rewrite for %s %s", from.method, from.path)
+		if !slices.Contains(rewriteMethods, from.method) {
+			return nil, fmt.Errorf("rewrite %s %s: method must be one of %s", from.method, from.path, strings.Join(rewriteMethods, ", "))
 		}
-		unit.aliases[from] = aliasTarget{operationKey{from.method, rule.To.Path}, rule.To.ServiceName}
+		if !slices.Equal(templateParameters(from.path), templateParameters(rule.To.Path)) {
+			return nil, fmt.Errorf("rewrite %s %s: from and to must have the same parameter names", from.method, from.path)
+		}
+		options, err := parseAliasOptions(rule.Visibility, rule.Deprecated, rule.Sunset)
+		if err != nil {
+			return nil, fmt.Errorf("rewrite %s %s: %w", from.method, from.path, err)
+		}
+		if _, exists := unit.aliases[from]; exists {
+			return nil, fmt.Errorf("duplicate rewrite or alias for %s %s", from.method, from.path)
+		}
+		unit.aliases[from] = aliasTarget{operationKey{from.method, rule.To.Path}, rule.To.ServiceName, options, true, false}
+	}
+	if err := checkAliasShapes(unit); err != nil {
+		return nil, err
+	}
+	for from, alias := range unit.aliases {
+		if alias.unselected {
+			unit.passthrough = append(unit.passthrough, from)
+			if unit.unselectedAliases == nil {
+				unit.unselectedAliases = make(map[operationKey]aliasTarget)
+			}
+			unit.unselectedAliases[from] = alias
+			delete(unit.aliases, from)
+		}
 	}
 	return unit, nil
+}
+
+var rewriteMethods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"}
+
+// checkAliasShapes rejects an alias whose method and path shape is that of
+// another alias, an operation, internal and unselected ones included, or an
+// extra route of the service, so no two routes of one shape compete for a
+// path. Templates of other shapes can still match one path, as for any
+// operations: the matcher decides, and serve matches an alias's successor
+// path again, so an alias serves only its own target.
+// A rewrite of one of the service's own operations, at exactly its path,
+// replaces it, as rewrites always have.
+func checkAliasShapes(unit *serviceUnit) error {
+	shapes := make(map[operationKey]operationKey)
+	add := func(key operationKey) {
+		shape := operationKey{key.method, pathShape(key.path)}
+		if _, taken := shapes[shape]; !taken {
+			shapes[shape] = key
+		}
+	}
+	for key := range unit.native {
+		add(key)
+	}
+	for _, key := range unit.denied {
+		add(key)
+	}
+	for _, key := range unit.passthrough {
+		add(key)
+	}
+	for _, extra := range unit.extras {
+		add(extra.key)
+	}
+	aliases := slices.SortedFunc(maps.Keys(unit.aliases), compareOperationKeys)
+	for _, from := range aliases {
+		other, taken := shapes[operationKey{from.method, pathShape(from.path)}]
+		_, native := unit.native[from]
+		replaces := unit.aliases[from].rewrite && other == from && (native || slices.Contains(unit.passthrough, from))
+		if taken && !replaces {
+			return fmt.Errorf("alias %s %s has the same path shape as the route %s %s", from.method, from.path, other.method, other.path)
+		}
+	}
+	seen := make(map[operationKey]operationKey, len(aliases))
+	for _, from := range aliases {
+		shape := operationKey{from.method, pathShape(from.path)}
+		if other, taken := seen[shape]; taken {
+			return fmt.Errorf("aliases %s %s and %s %s have the same path shape", other.method, other.path, from.method, from.path)
+		}
+		seen[shape] = from
+	}
+	return nil
 }
 
 // compile builds one candidate from per-service contracts. Every contract is a
@@ -1731,19 +2301,59 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 			warn("rewrite %s %s has missing or rewritten target %s", from.method, from.path, to.path)
 			continue
 		}
-		// An unlisted source, or an owner that does not publish, keeps the
-		// rewrite out of the document. An unlisted target already does.
-		if original.visibility == visibilityUnlisted || !units[owner].binding.published() {
+		// An unlisted alias or source, or an owner that does not publish, keeps
+		// the alias out of the document. An unlisted target already does.
+		if alias.visibility != visibilityPublic || original.visibility == visibilityUnlisted || !units[owner].binding.published() {
 			target.visibility = visibilityUnlisted
 		}
 		// A rewrite keeps the SDK identity of the original public route.
 		target.operationID = original.operationID
+		target.alias = &routeAlias{owner: owner, key: from, successor: to.path, aliasOptions: alias.aliasOptions, rewrite: alias.rewrite}
 		published[from] = target
+	}
+	// An alias preflights like its target: where the target has an OPTIONS
+	// operation, the alias gets one too, unless any OPTIONS route, denial or
+	// unselected operation could match a path of the alias, so the derived
+	// one never stands in for another.
+	var optionPaths []string
+	for _, keys := range [][]operationKey{slices.Collect(maps.Keys(native)), slices.Collect(maps.Keys(aliases)), out.denied, out.passthrough} {
+		for _, key := range keys {
+			if key.method == http.MethodOptions {
+				optionPaths = append(optionPaths, key.path)
+			}
+		}
+	}
+	for _, extra := range out.extras {
+		if extra.key.method == http.MethodOptions {
+			optionPaths = append(optionPaths, extra.key.path)
+		}
+	}
+	for _, from := range slices.SortedFunc(maps.Keys(aliases), compareOperationKeys) {
+		routed, ok := published[from]
+		if !ok || routed.alias == nil || from.method == http.MethodOptions ||
+			slices.ContainsFunc(optionPaths, func(path string) bool { return templatesOverlap(path, from.path) }) {
+			continue
+		}
+		successor := operationKey{http.MethodOptions, routed.alias.successor}
+		target, exists := native[successor]
+		if _, rewritten := aliases[successor]; !exists || rewritten || target.visibility == visibilityInternal {
+			continue
+		}
+		if routed.visibility == visibilityUnlisted {
+			target.visibility = visibilityUnlisted
+		}
+		key := operationKey{http.MethodOptions, from.path}
+		target.operationID = ""
+		target.alias = &routeAlias{owner: routed.alias.owner, key: key, successor: successor.path, aliasOptions: routed.alias.aliasOptions,
+			rewrite: routed.alias.rewrite, derived: true}
+		published[key] = target
+		keyOwners[key] = routed.alias.owner
+		optionPaths = append(optionPaths, from.path)
 	}
 	paths := make(map[string]map[string]any)
 	tags := make(documentTags)
 	operationIDs := make(map[string]operationKey)
-	unlistedComponents := make(map[string]map[string]any)
+	unlistedComponents := map[string]map[string]any{unlistedOutput: nil}
 	documentedSources := make(map[string]*sourceDoc)
 	out.counts = make(map[string]serviceCounts, len(units))
 	count := func(owner string, update func(*serviceCounts)) {
@@ -1759,7 +2369,7 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 		if key.path == bindings.OpenAPI.YAMLPath || key.path == bindings.OpenAPI.JSONPath {
 			return out, &assemblyError{source.service, fmt.Errorf("OpenAPI endpoint conflicts with route %s %s", key.method, key.path)}
 		}
-		out.routes = append(out.routes, compiledOperation{key, source.service, source.path, source.protected})
+		out.routes = append(out.routes, compiledOperation{key, source.service, source.path, source.protected, source.alias})
 		count(keyOwners[key], func(c *serviceCounts) { c.routes++ })
 		operationComponents := components
 		if source.visibility == visibilityUnlisted {
@@ -1858,6 +2468,11 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 	}
 	for _, route := range out.routes {
 		fmt.Fprintf(hash, "%s %s => %s %s %v\n", route.key.method, route.key.path, route.service, route.path, route.protected)
+		// What an alias's responses announce is not in the document when it is
+		// unlisted, so it is part of the revision here.
+		if alias := route.alias; alias != nil {
+			fmt.Fprintf(hash, "alias %s %s => %s deprecated=%v sunset=%s\n", alias.key.method, alias.key.path, alias.successor, alias.deprecated, alias.sunset.Format(time.RFC3339))
+		}
 	}
 	slices.SortFunc(out.extras, func(a, b compiledOperation) int { return compareOperationKeys(a.key, b.key) })
 	for _, extra := range out.extras {
@@ -1875,6 +2490,32 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 	}
 	out.revision = hex.EncodeToString(hash.Sum(nil))
 	return out, nil
+}
+
+// templatesOverlap reports whether some path could match both templates. A
+// parameter or a template inside a segment may match any segment, and an
+// extra route's trailing /* any rest of the path, so it errs towards true.
+func templatesOverlap(a, b string) bool {
+	as, bs := strings.Split(a, "/"), strings.Split(b, "/")
+	if as[len(as)-1] == "*" || bs[len(bs)-1] == "*" {
+		if bs[len(bs)-1] == "*" {
+			as, bs = bs, as
+		}
+		as = as[:len(as)-1]
+		if len(bs) < len(as) {
+			return false
+		}
+		bs = bs[:len(as)]
+	}
+	if len(as) != len(bs) {
+		return false
+	}
+	for i := range as {
+		if as[i] != bs[i] && !strings.Contains(as[i], "{") && !strings.Contains(bs[i], "{") {
+			return false
+		}
+	}
+	return true
 }
 
 func cmpBool(a, b bool) int {

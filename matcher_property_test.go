@@ -13,7 +13,8 @@ import (
 type propertyOperation struct {
 	method, path string
 	// kind is selected, unselected (outside the operations selection),
-	// internal or extra.
+	// internal, extra, or alias (an x-darban-aliases entry of a selected
+	// operation at /al followed by its path).
 	kind string
 }
 
@@ -106,7 +107,7 @@ func (r *propertyRig) do(method, path string) (int, bool, string) {
 // may refuse more than TSF (fail closed), never less.
 func TestProxiedRequestsReachTheOperationTSFRuns(t *testing.T) {
 	segments := []string{"v1", "items", "{a}", "items{batch}", "x{y}", "item{s}", "{b}"}
-	requests := []string{"v1", "items", "itemsZ", "items:batch", "x:y", "xQ", "zz", "item:s", "itemZ"}
+	requests := []string{"v1", "items", "itemsZ", "items:batch", "x:y", "xQ", "zz", "item:s", "itemZ", "al"}
 	methods := []string{http.MethodGet, http.MethodPost}
 	random := rand.New(rand.NewSource(42))
 	counts := map[string]int{}
@@ -147,6 +148,20 @@ func TestProxiedRequestsReachTheOperationTSFRuns(t *testing.T) {
 				operations = append(operations, propertyOperation{extra.Method, extra.Path, "extra"})
 			}
 		}
+		// Sometimes alias a selected operation at /al followed by its path,
+		// which TSF sees as one more route to the same backend path.
+		aliased := -1
+		if random.Intn(2) == 0 {
+			var selected []int
+			for i, operation := range operations {
+				if operation.kind == "selected" {
+					selected = append(selected, i)
+				}
+			}
+			if len(selected) > 0 {
+				aliased = selected[random.Intn(len(selected))]
+			}
+		}
 		byPath := map[string]string{}
 		var order []string
 		selection := []operationSelection{{Method: "get", Path: "/sel"}}
@@ -163,9 +178,15 @@ func TestProxiedRequestsReachTheOperationTSFRuns(t *testing.T) {
 				continue
 			}
 			byPath[operation.path] += fmt.Sprintf("    %s:\n      operationId: op%d\n      security: [{account: []}]\n      responses: {'200': {description: OK}}\n", method, i)
+			if i == aliased {
+				byPath[operation.path] += fmt.Sprintf("      x-darban-aliases: [{path: '/al%s'}]\n", operation.path)
+			}
 			if operation.kind == "selected" {
 				selection = append(selection, operationSelection{Method: method, Path: operation.path})
 			}
+		}
+		if aliased >= 0 {
+			operations = append(operations, propertyOperation{operations[aliased].method, "/al" + operations[aliased].path, "alias"})
 		}
 		openAPI := "openapi: 3.1.0\npaths:\n" + anonymousOperation("get", "/sel", "sel")
 		for _, path := range order {
@@ -199,6 +220,14 @@ func TestProxiedRequestsReachTheOperationTSFRuns(t *testing.T) {
 				if !found || chosen.kind != "extra" || sent != method+" "+path {
 					t.Errorf("%s /shop%s was served without the gateway's authorization as %q, but TSF runs %v %v; operations %v", method, path, sent, chosen, found, operations)
 				}
+			case found && chosen.kind == "alias":
+				// The backend runs the aliased operation at the sent path, or the
+				// alias would reach another route through its parameters.
+				counts["alias"]++
+				target, reached := tsfSelect(operations, method, strings.TrimPrefix(path, "/al"))
+				if sent != method+" "+strings.TrimPrefix(path, "/al") || !reached || target.kind != "selected" || "/al"+target.path != chosen.path {
+					t.Errorf("%s /shop%s reached the alias's backend as %q, where TSF runs %v %v; operations %v", method, path, sent, target, reached, operations)
+				}
 			default:
 				counts["contract"]++
 				if !found || chosen.kind != "selected" || sent != method+" "+path {
@@ -207,7 +236,7 @@ func TestProxiedRequestsReachTheOperationTSFRuns(t *testing.T) {
 			}
 		}
 	}
-	if counts["checked"] < 10000 || counts["contract"] == 0 || counts["refused"] == 0 || counts["extra"] == 0 {
+	if counts["checked"] < 10000 || counts["contract"] == 0 || counts["refused"] == 0 || counts["extra"] == 0 || counts["alias"] == 0 {
 		t.Fatalf("too little coverage: %v", counts)
 	}
 	t.Logf("counts %v", counts)

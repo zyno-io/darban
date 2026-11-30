@@ -71,11 +71,25 @@ spec:
                       type: string
                       pattern: '^[a-f0-9]{64}$'
                 rewrites:
+                  description: >-
+                    Aliases of operations, of this or another service, under this
+                    contract's prefix. Paths are operation paths; from and to use the
+                    same parameter names and the same method.
                   type: array
                   items:
                     type: object
                     required: [from, to]
                     properties:
+                      visibility:
+                        description: unlisted (the default) routes the alias without documenting it.
+                        type: string
+                        enum: [public, unlisted]
+                      deprecated:
+                        description: Responses carry Deprecation true.
+                        type: boolean
+                      sunset:
+                        description: An RFC 3339 timestamp or HTTP-date, sent as the Sunset header.
+                        type: string
                       from:
                         type: object
                         required: [method, path]

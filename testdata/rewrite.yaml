@@ -4,3 +4,4 @@
   to:
     serviceName: observatory
     path: /observatory/sky/v2/objects
+  visibility: public

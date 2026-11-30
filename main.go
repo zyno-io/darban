@@ -38,6 +38,8 @@ type registeredRoute struct {
 	path    string
 	// protected reports that the gateway authorizes the operation.
 	protected bool
+	// alias is set for an alias of an operation.
+	alias *routeAlias
 }
 
 var (
@@ -205,6 +207,8 @@ type gateway struct {
 	authClient       *http.Client
 	upstreamTLS      *upstreamVerifier
 	endpoints        endpointCatalog
+	// aliasHits counts the requests each alias routed, across snapshots.
+	aliasHits *aliasCounters
 }
 
 func newGateway(bindings upstreamBindings) *gateway {
@@ -217,6 +221,7 @@ func newGateway(bindings upstreamBindings) *gateway {
 	return &gateway{
 		contractStatus: new(contractStatusStore),
 		bindingsStatus: new(bindingsStatusStore),
+		aliasHits:      new(aliasCounters),
 		upstreamTLS:    verifier,
 		bindings:       bindings,
 		transports:     &transports{base: newTransport(tlsConfig)},
@@ -280,7 +285,7 @@ func (g *gateway) build(compiled candidate) *snapshot {
 		active.passthrough[key] = true
 	}
 	register := func(route compiledOperation) registeredRoute {
-		return registeredRoute{key: route.key, service: route.service, path: route.path, protected: route.protected}
+		return registeredRoute{key: route.key, service: route.service, path: route.path, protected: route.protected, alias: route.alias}
 	}
 	for _, route := range compiled.routes {
 		active.routes[route.key] = register(route)
@@ -349,8 +354,25 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 		// On a backendCORS owner an OPTIONS operation is served as itself,
 		// with its own policy. Any other preflight goes to the backend for a
 		// path it serves, when the service that serves the path, which a
-		// rewrite can make another one, is backendCORS too.
+		// rewrite can make another one, is backendCORS too. An alias's OPTIONS
+		// operation preflights like its target's, by the target's CORS mode.
 		options := active.match(http.MethodOptions, path, r.URL.Path, legacyPrefix)
+		if options.route != nil && options.route.alias != nil && options.route.alias.derived {
+			// A derived OPTIONS alias stands only for the aliases it follows. A
+			// preflight for another method on the path is decided by that
+			// method's route, as if the derived alias did not exist.
+			target := active.match(requested, path, r.URL.Path, legacyPrefix)
+			if target.route == nil || target.route.alias == nil || target.route.service != options.route.service ||
+				target.route.alias.successor != options.route.alias.successor {
+				if method == http.MethodOptions {
+					match = routeMatch{}
+				}
+				options = routeMatch{}
+			}
+		}
+		if options.route != nil && options.route.alias != nil {
+			owner = active.services[options.route.service]
+		}
 		if owner.BackendCORS && (options.route != nil || options.denied || options.invalid || options.passthrough) {
 			match, method = options, http.MethodOptions
 		} else if target := active.match(requested, path, r.URL.Path, legacyPrefix); target.route != nil &&
@@ -365,6 +387,16 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 		return
 	}
 	registered := *match.route
+	if registered.alias != nil {
+		// A parameter can hold a value the target's routes treat differently,
+		// such as a literal sibling or an internal path, so the alias serves
+		// only what its successor path reaches as itself.
+		if !active.aliasReaches(registered.alias, match.params) {
+			writeStatus(w, http.StatusNotFound)
+			return
+		}
+		g.announceAlias(w, registered.alias, match.params, legacyPrefix != "")
+	}
 	proxy := active.proxies[registered.service]
 	upstreamMethod := ""
 	if r.Method == http.MethodHead && registered.key.method == http.MethodGet {
@@ -391,9 +423,35 @@ func main() {
 	printSpec := flag.Bool("print-spec", false, "compile the contracts once and print the public OpenAPI")
 	printReport := flag.Bool("report", false, "compile the contracts once, print what the gateway does with each operation, and exit 1 on a rejection")
 	bindingsPath := flag.String("bindings", "/config/bindings.json", "private service bindings")
+	checkContract := flag.String("check-contract", "", "compile this OpenAPI YAML as -service's contract, as the live gateway would, and exit 1 with the reason when it fails; -contracts optionally lists the live contracts")
+	checkService := flag.String("service", "", "the service -check-contract checks")
+	checkRewrites := flag.String("rewrites", "", "with -check-contract: the service's spec.rewrites, as a YAML or JSON list")
+	checkUpstream := flag.String("upstream", "", "with -check-contract: the service's spec.upstream")
+	checkPrefix := flag.String("prefix", "", "with -check-contract: the service's spec.prefix")
 	cert := flag.String("cert", "/tls/tls.crt", "gateway TLS certificate")
 	key := flag.String("key", "/tls/tls.key", "gateway TLS key")
 	flag.Parse()
+
+	if *checkContract != "" || *checkService != "" || *checkRewrites != "" || *checkUpstream != "" || *checkPrefix != "" {
+		switch {
+		case *checkContract == "" || *checkService == "":
+			log.Fatal("-check-contract and -service go together; -rewrites, -upstream and -prefix need them")
+		case *manifest != "" || *namespace != "" || *printSpec || *printReport:
+			log.Fatal("-check-contract takes only -service, -bindings, -contracts, -rewrites, -upstream and -prefix")
+		}
+		// The CA bundle is the gateway's to read; a check does not dial.
+		bindings, _, err := readBindings(*bindingsPath, false, false)
+		if err != nil {
+			log.Fatal(err)
+		}
+		check := contractCheck{openAPIPath: *checkContract, service: *checkService, contractsPath: *contracts,
+			rewritesPath: *checkRewrites, upstream: *checkUpstream, prefix: *checkPrefix}
+		if err := check.run(os.Stdout, bindings); err != nil {
+			fmt.Fprintf(os.Stderr, "contract %s rejected: %s\n", *checkService, oneLine(err.Error()))
+			os.Exit(1)
+		}
+		return
+	}
 
 	sources := 0
 	for _, source := range []string{*manifest, *namespace, *contracts} {
@@ -509,8 +567,13 @@ func main() {
 			return
 		}
 		cpu := int64(usage.Utime.Sec+usage.Stime.Sec)*1_000_000 + int64(usage.Utime.Usec) + int64(usage.Stime.Usec)
+		body, err := json.Marshal(metrics{Requests: requests.Load(), CPUMicros: cpu, Aliases: gateway.aliasHits.list(active.Load())})
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, "{\"requests\":%d,\"cpuMicros\":%d}\n", requests.Load(), cpu)
+		w.Write(append(body, '\n'))
 	})
 
 	apiServer := &http.Server{

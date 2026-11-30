@@ -20,11 +20,11 @@ GET /bad/items/{id} bad public documented=no -> 503 closed
 GET /bad/public/{id} bad public documented=no -> 503 closed
 POST /bad/zrpc/{method} bad internal documented=no -> 503 closed
 GET /shop/admin/stats shop internal documented=no -> 404 internal
-GET /shop/archived shop rewrite to=archive:/items -> 404 internal
+ALIAS GET /shop/archived shop -> GET archive:/items (rewrite, unlisted) documented=no => 404 internal
 GET /shop/hidden shop unlisted documented=no -> proxy auth=authz
 DELETE /shop/items/{id} shop public documented=yes -> proxy auth=authz
 GET /shop/items/{id} shop public documented=yes -> proxy auth=authz
-GET /shop/old shop rewrite to=shop:/hidden -> proxy auth=authz
+ALIAS GET /shop/old shop -> GET /shop/hidden (rewrite, unlisted) documented=no => proxy auth=authz
 GET /shop/public/{id} shop public documented=yes -> proxy auth=none
 POST /shop/zrpc/{method} shop internal documented=no -> 404 internal
 GET /suite/admin/stats suite internal documented=no -> 404 internal
@@ -41,4 +41,4 @@ DELETE /talk/items/{id} talk public documented=no -> proxy auth=authz
 GET /talk/items/{id} talk public documented=no -> proxy auth=authz
 GET /talk/public/{id} talk public documented=no -> proxy auth=none
 POST /talk/zrpc/{method} talk internal documented=no -> 404 internal
-summary ok=false 404-internal=7 404-unselected=3 503-closed=6 extras=2 operations=24 proxy-authz=8 proxy-none=4 rewrites=2 services=6
+summary ok=false 404-internal=7 404-unselected=3 503-closed=6 aliases=2 aliases-unlisted=2 extras=2 operations=24 proxy-authz=8 proxy-none=4 services=6

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"sigs.k8s.io/yaml"
 )
@@ -120,6 +121,14 @@ func writeReport(w io.Writer, regs []registration, bindings upstreamBindings) (b
 			}
 		}
 	}
+	// An alias whose target has an OPTIONS operation gets one too.
+	for _, route := range compiled.routes {
+		if alias := route.alias; alias != nil && alias.derived {
+			_, documented := document.Paths[alias.key.path]["options"]
+			lines = append(lines, aliasLine(alias.key, alias.key.method, alias.successor, alias.owner, alias.aliasOptions, alias.rewrite, true,
+				documented, reportOutcome(alias.key, true, true, table, compiled.services), summary))
+		}
+	}
 	for _, name := range slices.Sorted(maps.Keys(report.accepted)) {
 		unit := report.accepted[name]
 		outcome := func(key operationKey) string {
@@ -128,12 +137,18 @@ func writeReport(w io.Writer, regs []registration, bindings upstreamBindings) (b
 			}
 			return reportOutcome(key, true, true, table, compiled.services)
 		}
-		for _, from := range slices.SortedFunc(maps.Keys(unit.aliases), compareOperationKeys) {
-			target := unit.aliases[from]
-			result := outcome(from)
-			summary[result]++
-			summary["rewrites"]++
-			lines = append(lines, fmt.Sprintf("%s %s %s rewrite to=%s:%s -> %s", from.method, from.path, name, target.service, target.key.path, result))
+		declared := maps.Clone(unit.aliases)
+		maps.Copy(declared, unit.unselectedAliases)
+		for _, from := range slices.SortedFunc(maps.Keys(declared), compareOperationKeys) {
+			alias := declared[from]
+			to := alias.service + ":" + alias.key.path
+			if served, ok := compiled.services[alias.service]; ok {
+				if public, mapped := served.publicPath(alias.key.path); mapped {
+					to = public
+				}
+			}
+			_, documented := document.Paths[from.path][strings.ToLower(from.method)]
+			lines = append(lines, aliasLine(from, alias.key.method, to, name, alias.aliasOptions, alias.rewrite, false, documented, outcome(from), summary))
 		}
 		for _, extra := range unit.extras {
 			result := outcome(extra.key)
@@ -146,9 +161,16 @@ func writeReport(w io.Writer, regs []registration, bindings upstreamBindings) (b
 			lines = append(lines, fmt.Sprintf("%s %s %s extra auth=%s -> %s", extra.key.method, extra.key.path, name, auth, result))
 		}
 	}
+	// Lines sort by path: the second field, or the third of an ALIAS line.
+	linePath := func(line string) string {
+		fields := strings.Fields(line)
+		if fields[0] == "ALIAS" {
+			return fields[2]
+		}
+		return fields[1]
+	}
 	slices.SortFunc(lines, func(a, b string) int {
-		fa, fb := strings.Fields(a), strings.Fields(b)
-		if c := strings.Compare(fa[1], fb[1]); c != 0 {
+		if c := strings.Compare(linePath(a), linePath(b)); c != 0 {
 			return c
 		}
 		return strings.Compare(a, b)
@@ -162,6 +184,34 @@ func writeReport(w io.Writer, regs []registration, bindings upstreamBindings) (b
 	}
 	fmt.Fprintf(w, "summary ok=%v %s\n", ok, strings.Join(counts, " "))
 	return ok, nil
+}
+
+// aliasLine describes an alias, ALIAS METHOD path service -> METHOD target
+// (flags) documented=yes|no => outcome, and counts it in the summary. The
+// flags are rewrite for a spec.rewrites entry, derived for the OPTIONS alias
+// that follows its target's OPTIONS operation, the visibility, deprecated and
+// the sunset.
+func aliasLine(from operationKey, method, to, owner string, options aliasOptions, rewrite, derived, documented bool, result string, summary map[string]int) string {
+	var flags []string
+	if rewrite {
+		flags = append(flags, "rewrite")
+	}
+	if derived {
+		flags = append(flags, "derived")
+	}
+	flags = append(flags, string(options.visibility))
+	summary["aliases"]++
+	summary["aliases "+string(options.visibility)]++
+	if options.deprecated {
+		flags = append(flags, "deprecated")
+		summary["aliases deprecated"]++
+	}
+	if !options.sunset.IsZero() {
+		flags = append(flags, "sunset="+options.sunset.Format(time.RFC3339))
+	}
+	summary[result]++
+	return fmt.Sprintf("ALIAS %s %s %s -> %s %s (%s) documented=%s => %s", from.method, from.path, owner, method, to,
+		strings.Join(flags, ", "), yesNo(documented), result)
 }
 
 // reportOutcome says what a request for an operation's template gets: 404
