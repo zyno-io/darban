@@ -435,3 +435,88 @@ func mapKeys[V any](m map[string]V) []string {
 func sameElements(a, b []string) bool {
 	return reflect.DeepEqual(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
 }
+
+func tagOverrideContract(tags string) string {
+	return `openapi: 3.1.0
+tags:
+` + tags + `
+paths:
+  /voicemail:
+    get:
+      operationId: listVoicemail
+      tags: [voicemail]
+      security: []
+      x-darban-policy: anonymous
+      responses: {'200': {description: OK}}
+  /billing/invoices:
+    get:
+      operationId: listInvoices
+      tags: [invoices]
+      security: []
+      x-darban-policy: anonymous
+      responses: {'200': {description: OK}}
+`
+}
+
+func composeTagOverrides(t *testing.T, tags string) (map[string]map[string]any, []string) {
+	t.Helper()
+	got, report := compile([]registration{{serviceName: "talk", rewrites: "[]", openAPI: tagOverrideContract(tags)}}, docsBindings("talk"), nil)
+	if outcome := report.services["talk"]; outcome.rejection != "" {
+		t.Fatal(outcome.rejection)
+	}
+	var document composedDocument
+	if err := json.Unmarshal(got.specJSON, &document); err != nil {
+		t.Fatal(err)
+	}
+	byName := make(map[string]map[string]any)
+	for _, tag := range document.Tags {
+		byName[tag["name"].(string)] = tag
+	}
+	return byName, report.services["talk"].warnings
+}
+
+func TestTagOverridesReachComposedTags(t *testing.T) {
+	tags, warnings := composeTagOverrides(t, `  - {name: voicemail, x-displayName: ZynoTalk Voicemail, x-zyno-section: voicemail}
+  - {name: invoices, x-zyno-section: ""}`)
+	if len(warnings) != 0 {
+		t.Fatalf("warnings %v", warnings)
+	}
+	voicemail := tags["talkVoicemail"]
+	if voicemail["x-displayName"] != "ZynoTalk Voicemail" || voicemail["x-zyno-section"] != "voicemail" {
+		t.Errorf("voicemail %v", voicemail)
+	}
+	// The name stays prefixed, and the empty section is kept: it means top level.
+	invoices := tags["talkInvoices"]
+	if section, ok := invoices["x-zyno-section"]; !ok || section != "" {
+		t.Errorf("invoices %v", invoices)
+	}
+	if invoices["x-displayName"] != "Invoices" {
+		t.Errorf("derived display name lost: %v", invoices)
+	}
+}
+
+func TestTagWithoutOverridesHasNoSection(t *testing.T) {
+	tags, warnings := composeTagOverrides(t, `  - {name: voicemail, description: Mail.}`)
+	if len(warnings) != 0 {
+		t.Fatalf("warnings %v", warnings)
+	}
+	if _, ok := tags["talkVoicemail"]["x-zyno-section"]; ok {
+		t.Errorf("unexpected section: %v", tags["talkVoicemail"])
+	}
+}
+
+func TestInvalidTagOverridesAreDroppedWithWarnings(t *testing.T) {
+	tags, warnings := composeTagOverrides(t, `  - {name: voicemail, x-displayName: "  ", x-zyno-section: not/valid}
+  - {name: invoices, x-displayName: 7, x-zyno-section: [a]}`)
+	if len(warnings) != 4 {
+		t.Fatalf("warnings %v", warnings)
+	}
+	for _, name := range []string{"talkVoicemail", "talkInvoices"} {
+		if _, ok := tags[name]["x-zyno-section"]; ok {
+			t.Errorf("%s kept an invalid section: %v", name, tags[name])
+		}
+	}
+	if tags["talkVoicemail"]["x-displayName"] != "Voicemail" || tags["talkInvoices"]["x-displayName"] != "Invoices" {
+		t.Errorf("display names %v %v", tags["talkVoicemail"], tags["talkInvoices"])
+	}
+}

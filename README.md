@@ -430,6 +430,11 @@ any change to the tag names, which SDK generators use:
   tags of one group would read the same, as `admin` and `shopAdmin` can with
   `prefixTags: firstOnly`, the later one shows its published name. A
   `description` the contract gives the tag in its own `tags` list is kept.
+  So are its `x-displayName`, which replaces the derived one, and its
+  `x-zyno-section`, a section key for the reference site; the empty string
+  means top level. A `x-displayName` that is not a non-empty string, or an
+  `x-zyno-section` that is neither empty nor matches
+  `^[A-Za-z0-9][A-Za-z0-9._-]*$`, is dropped with a contract warning.
 - `x-tagGroups` groups the tags by service, in service-name order. A group is
   named by the service's `title` binding, by default its name title-cased, so
   `book-catalog` is "Book Catalog". A name two services would share gets the

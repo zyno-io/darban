@@ -650,6 +650,52 @@ func (s sourceDoc) tagDescription(name string) string {
 	return ""
 }
 
+// tagOverrides holds the display hints a contract gives a tag with
+// x-displayName and x-zyno-section. Only valid values are kept.
+type tagOverrides struct {
+	displayName string
+	// section is meaningful when hasSection is set; the empty section is the
+	// top level.
+	section    string
+	hasSection bool
+}
+
+var sectionKey = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// tagOverrides returns the valid x-displayName and x-zyno-section of a tag in
+// the contract's tags list, and a warning for each invalid value, which is
+// dropped.
+func (s sourceDoc) tagOverrides(name string) (tagOverrides, []string) {
+	var overrides tagOverrides
+	var warnings []string
+	var tags []any
+	if json.Unmarshal(s.Tags, &tags) != nil {
+		return overrides, nil
+	}
+	for _, value := range tags {
+		tag, ok := value.(map[string]any)
+		if !ok || tag["name"] != name {
+			continue
+		}
+		if raw, present := tag["x-displayName"]; present {
+			if display, ok := raw.(string); ok && strings.TrimSpace(display) != "" {
+				overrides.displayName = strings.TrimSpace(display)
+			} else {
+				warnings = append(warnings, fmt.Sprintf("tag %s: x-displayName must be a non-empty string; ignored", name))
+			}
+		}
+		if raw, present := tag["x-zyno-section"]; present {
+			if section, ok := raw.(string); ok && (section == "" || sectionKey.MatchString(section)) {
+				overrides.section, overrides.hasSection = section, true
+			} else {
+				warnings = append(warnings, fmt.Sprintf("tag %s: x-zyno-section must match %s or be empty; ignored", name, sectionKey))
+			}
+		}
+		break
+	}
+	return overrides, warnings
+}
+
 type sourceOperation struct {
 	service string
 	path    string
@@ -698,7 +744,8 @@ type candidate struct {
 	root   string
 	owners map[string]string
 	// aliasWarnings holds, by owning service, why a rewrite of that service is
-	// denied although its target is served. It never rejects a contract.
+	// denied although its target is served, and which tag display hints are
+	// dropped as invalid. It never rejects a contract.
 	aliasWarnings map[string][]string
 	// counts holds, by service, its routed, documented and denied keys.
 	counts   map[string]serviceCounts
@@ -2625,6 +2672,7 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 	operationIDs := make(map[string]operationKey)
 	unlistedComponents := map[string]map[string]any{unlistedOutput: nil}
 	documentedSources := make(map[string]*sourceDoc)
+	checkedTags := make(map[string]bool)
 	out.counts = make(map[string]serviceCounts, len(units))
 	count := func(owner string, update func(*serviceCounts)) {
 		counts := out.counts[owner]
@@ -2662,7 +2710,15 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 			return out, &assemblyError{source.service, fmt.Errorf("%s %s: %w", key.method, key.path, err)}
 		}
 		for _, tag := range operationTags {
-			tags.add(source.service, tag, source.source.tagDescription(tag.original))
+			overrides, warnings := source.source.tagOverrides(tag.original)
+			if id := source.service + "\x00" + tag.original; !checkedTags[id] {
+				checkedTags[id] = true
+				if out.aliasWarnings == nil {
+					out.aliasWarnings = make(map[string][]string)
+				}
+				out.aliasWarnings[source.service] = append(out.aliasWarnings[source.service], warnings...)
+			}
+			tags.add(source.service, tag, source.source.tagDescription(tag.original), overrides)
 		}
 		security := make(securityRequirements, 0, len(source.requirements))
 		// Each requirement keeps all its schemes, which must all be met, in a
