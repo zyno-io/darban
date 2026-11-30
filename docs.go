@@ -16,16 +16,17 @@ type documentTags map[string]map[string]documentTag
 
 type documentTag struct {
 	original, description string
+	overrides             tagOverrides
 }
 
-func (t documentTags) add(service string, tag publishedTag, description string) {
+func (t documentTags) add(service string, tag publishedTag, description string, overrides tagOverrides) {
 	if t[service] == nil {
 		t[service] = make(map[string]documentTag)
 	}
 	if existing, ok := t[service][tag.name]; ok && existing.description != "" {
 		return
 	}
-	t[service][tag.name] = documentTag{tag.original, description}
+	t[service][tag.name] = documentTag{tag.original, description, overrides}
 }
 
 // render returns the top-level tags, grouped by service in name order and
@@ -35,6 +36,8 @@ func (t documentTags) add(service string, tag publishedTag, description string) 
 func (t documentTags) render(title func(service string) string) ([]map[string]any, []map[string]any) {
 	var tags, groups []map[string]any
 	entries, named := make(map[string]map[string]any), make(map[string]bool)
+	// chosen marks published tags whose entry has a display name a service chose.
+	chosen := make(map[string]bool)
 	for _, service := range slices.Sorted(maps.Keys(t)) {
 		names := slices.Sorted(maps.Keys(t[service]))
 		for _, name := range names {
@@ -43,6 +46,15 @@ func (t documentTags) render(title func(service string) string) ([]map[string]an
 			}
 			tag := t[service][name]
 			entry := map[string]any{"name": name, "x-displayName": displayName(tag.original)}
+			// A service's own hints replace the derived display name and
+			// say which section of the reference the tag belongs to.
+			if tag.overrides.displayName != "" {
+				entry["x-displayName"] = tag.overrides.displayName
+				chosen[name] = true
+			}
+			if tag.overrides.hasSection {
+				entry["x-zyno-section"] = tag.overrides.section
+			}
 			if tag.description != "" {
 				entry["description"] = tag.description
 			}
@@ -51,9 +63,18 @@ func (t documentTags) render(title func(service string) string) ([]map[string]an
 		}
 		// Two tags of a group can read the same, as admin and shopAdmin do
 		// with prefixTags: firstOnly; the later one shows its published name.
+		// A display name a service chose is kept.
 		shown := make(map[string]bool, len(names))
 		for _, name := range names {
+			if chosen[name] {
+				shown[entries[name]["x-displayName"].(string)] = true
+			}
+		}
+		for _, name := range names {
 			entry := entries[name]
+			if chosen[name] {
+				continue
+			}
 			if shown[entry["x-displayName"].(string)] {
 				entry["x-displayName"] = name
 			}
