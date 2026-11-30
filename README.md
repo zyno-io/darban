@@ -33,9 +33,10 @@ darban -contracts contracts.json -bindings bindings.json -report
 contract:
 
 - a line per service with `publish`, its state and its counts, then its
-  transport (origin, mount, `upstreamHost`, `legacyHosts`, long-response
+  transport (origin, mount, `upstreamHost`, `alternateHosts`, long-response
   settings, `backendAuth`, `backendCORS`, `forwardRequestHeaders`,
-  `debugOrigin` and `enabled`), and any rejection or warning. A bindings entry without a contract shows as
+  `debugOrigin` and `enabled`), for a root service a `routing:` line with
+  its prefix and root segments, and any rejection or warning. A bindings entry without a contract shows as
   `state=missing`, and a disabled service as `state=disabled`;
 - a line per contract operation:
   `METHOD path service visibility documented=yes|no -> outcome`;
@@ -92,23 +93,23 @@ Every service is described by its contract, and optionally by an entry under
   `origin` and `mount` replace those of `spec.upstream`, and its `prefix`
   replaces `spec.prefix`. Darban logs each disagreement once per distinct
   value. Fields only bindings carry, such as `extraRoutes`, `backendAuth` or
-  `legacyHosts`, are added to the contract's.
+  `alternateHosts`, are added to the contract's.
 - **Origins.** Without an entry `origin`, the contract chooses its own
   upstream: whoever can edit the `GatewayContract` decides where the
-  service's traffic goes, with its credentials, forwarded headers and legacy
+  service's traffic goes, with its credentials, forwarded headers and alternate
   hosts. Pin `origin` in bindings for every sensitive service, such as one
-  with `backendAuth`, `forwardRequestHeaders` or `legacyHosts`. A contract
+  with `backendAuth`, `forwardRequestHeaders` or `alternateHosts`. A contract
   whose `spec.upstream` names another origin is then still served at the
   pinned one, and the disagreement is logged.
 - **No contract.** An entry whose service has no accepted contract serves
-  nothing: its prefix and its legacy hosts return `503` for every request,
+  nothing: its prefix and its alternate hosts return `503` for every request,
   extra routes included, until a good contract arrives. A contract with
   neither `spec.upstream` nor an entry `origin` is rejected.
 - **Kill switch.** An entry with `enabled: false`, which may be all it says,
-  turns the service off. Its prefix and legacy hosts return `503` for every
+  turns the service off. Its prefix and alternate hosts return `503` for every
   request: nothing is proxied, extra routes included, and its operations
   leave the combined OpenAPI. Its contract is still validated, reported and
-  kept as last good, and it keeps its prefix and legacy hosts, so no other
+  kept as last good, and it keeps its prefix and alternate hosts, so no other
   contract can claim them while it is off. A rewrite from another service
   into it is denied, with a warning on the owner, and never rejects the
   owner's contract. Remove the field, or set it to `true`, to turn the
@@ -130,7 +131,7 @@ An entry that adds settings to a discovered service:
 ```json
 "services": {
   "auth": {"backendAuth": true, "forwardRequestHeaders": ["X-Tenant"],
-    "legacyHosts": ["auth.example.net"], "backendCORS": true},
+    "alternateHosts": ["auth.example.net"], "backendCORS": true},
   "suite": {"extraRoutes": [{"method": "GET", "path": "/assets/*", "auth": "none"}],
     "longResponsePaths": ["/exports/*"], "longResponseHeaderTimeout": "10m"}
 }
@@ -142,7 +143,7 @@ Every field is optional.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `prefix` | `spec.prefix`, else `/<name>` | The public path segment. |
+| `prefix` | `spec.prefix`, else `/<name>` | The public path segment, or `/` for one root service (see [Root service](#root-service)). |
 | `origin` | from `spec.upstream` | The upstream's scheme, host and port: a private Service. |
 | `mount` | path of `spec.upstream` | The upstream path that `prefix` stands for. |
 | `enabled` | `true` | `false` serves nothing, with `503`, and keeps the prefix. |
@@ -152,7 +153,7 @@ Every field is optional.
 | `extraRoutes` | none | Paths the contract cannot declare (see [Extra routes](#extra-routes)). |
 | `debugOrigin` | none | An alternate backend (see [Debug routing](#authorization-and-debug-routing)). |
 | `upstreamHost` | the origin's host | The `Host` header sent upstream. |
-| `legacyHosts` | none | Hostnames that reach the service without the prefix. |
+| `alternateHosts` | none | Hostnames that reach the service without the prefix. |
 | `backendAuth` | `false` | Leave every request's authorization to the backend. |
 | `forwardRequestHeaders` | none | Identity headers a `backendAuth` backend gets as the caller sent them. |
 | `backendCORS` | `false` | Leave CORS, including preflights, to the backend. |
@@ -163,11 +164,11 @@ Startup fails on:
 
 - an invalid value;
 - two services with the same effective prefix (a `prefix`, or `/<name>`
-  without one);
+  without one), or more than one with the prefix `/`;
 - a prefix that is the first segment of `openapi.yamlPath`,
   `openapi.jsonPath` or `authorization.path`;
-- a legacy host used twice, or equal to `hostname`, or on a service with a
-  `mount` (a legacy host serves the backend's own paths; a contract whose
+- an alternate host used twice, or equal to `hostname`, or on a service with a
+  `mount` (an alternate host serves the backend's own paths; a contract whose
   upstream has a path is rejected the same way);
 - `forwardRequestHeaders` without `backendAuth`, or naming `Authorization`,
   `Host`, `Forwarded`, a client-address header, `X-Forwarded-*`,
@@ -185,7 +186,7 @@ A contract with operations the gateway must authorize is rejected when
 ## The verified flow
 
 Darban is a route-aware reverse proxy that authorizes before it routes. Every
-request on every service and legacy host takes the same steps:
+request on every service and alternate host takes the same steps:
 
 1. **Match.** The method and path must match one of the service's contract
    operations (see [Operation paths](#operation-paths)) or one of its
@@ -228,9 +229,22 @@ such as probes, static assets and event streams:
   end in `/*` for a subtree, which also matches the path without it.
 - `auth` is `gateway` (the authorizer decides, which needs `authz`) or
   `none` (the backend does). A `backendAuth` service takes only `none`.
+- `from`, when set, is the route's public path, as a rewrite's `from.path`:
+  the full path, under the service's prefix, such as
+  `{"method": "GET", "path": "/internal/status", "from": "/catalog/status"}`.
+  `path` stays the upstream path the request is sent to. Without `from`,
+  the public path is `path` with the mount mapped to the prefix, as before.
+  `from` is an operation path that ends in `/*` exactly when `path` does,
+  with the same parameter names, filled in by name as for aliases. The
+  authorizer's `X-Original-*` headers keep the public URL as sent.
 
 They use the same matcher and guards as operations. An operation of the same
-shape keeps its own policy. Unknown keys, two routes of one method and path
+shape keeps its own policy, except against a route with `from`: like an
+alias, it is rejected when it has the method and path shape of any
+operation (`internal` and unselected ones included), alias, rewrite or
+other extra route. `/status` lists each service's `extraRoutes` with their
+public `path` and `upstreamPath`, and `-report` adds `upstream=` to a route
+with `from`. Unknown keys, two routes of one method and path
 shape, and an invalid method, path or `auth` fail startup. They count as
 `routes` in `/status`, and never appear in the document. An extra route is
 served only while its service has an accepted contract.
@@ -247,7 +261,7 @@ settings, whichever service owns it.
   matched, not the caller's spelling of it. So `/sdk/m%65` reaches the
   backend as `/sdk/me`, and `/a(1)` as `/a%281%29`. A trailing `/` on the
   request is kept. The query is sent as received.
-- `Host` is `upstreamHost` when set, the legacy hostname on a legacy host,
+- `Host` is `upstreamHost` when set, the alternate hostname on an alternate host,
   and otherwise the origin's host.
 - The response-header timeout is 60 seconds, or `longResponseHeaderTimeout`
   for an upstream path in `longResponsePaths`, where a trailing `/*` matches a
@@ -257,7 +271,7 @@ settings, whichever service owns it.
 - On the canonical hostname, a `Location` header that points at the upstream
   (or at `https://<upstreamHost>`), and a cookie `Path`, are mapped from the
   mount to the prefix. A cookie path outside the mount becomes the prefix, and
-  the cookie's `Domain` is removed. A legacy host keeps the upstream's paths.
+  the cookie's `Domain` is removed. An alternate host keeps the upstream's paths.
 - `X-Original-Method`, `X-Original-URI` and `X-Original-URL` describe the
   public request on a `backendAuth` service.
 - `Forwarded`, every `X-Forwarded-*` header, and the client-address headers
@@ -290,10 +304,10 @@ that serves the path decides: a preflight reaches the backend only when the
 alias's target is `backendCORS`, and the alias's derived `OPTIONS` operation
 (see [Aliases](#aliases)) follows the target's CORS mode.
 
-During a hostname migration, set a service's `legacyHosts` to the exact DNS
-names it previously served. A request on a legacy host is matched as the
+To serve a service on its own hostnames as well, set its `alternateHosts` to
+those exact DNS names. A request on an alternate host is matched as the
 same path under the prefix, with the same verified flow and authorization.
-Darban uses the original URL for authorization and preserves the legacy
+Darban uses the original URL for authorization and preserves the alternate
 hostname, cookie scope, paths and redirects. The combined OpenAPI stays on the
 canonical hostname.
 
@@ -323,6 +337,48 @@ of `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`, `X-Client-IP`,
 is never forwarded under its own name. `X-Real-IP` is set
 after every other header, so neither a copied request header nor an identity
 header the authorizer returns can change it.
+
+## Root service
+
+One service may set `prefix: /` in its bindings entry. Its operations route
+and publish at their own paths, so `/crm/contacts` is served as
+`/crm/contacts`, and a module that later becomes its own service with the
+prefix `/crm` keeps its URLs.
+
+```json
+"suite": {"prefix": "/"}
+```
+
+- The root service owns exactly the first path segments its routes use: its
+  operations (`internal` and unselected ones included), aliases and extra
+  routes. Each becomes a prefix of its own, shown as `segments` in `/status`
+  and in `-report`, and `-check-contract` prints them. Each must be a
+  literal, so a route such as `/{tenant}/x` is rejected.
+- A segment that another bindings entry reserves (its prefix), or the first
+  segment of `openapi.yamlPath`, `openapi.jsonPath` or `authorization.path`, rejects
+  the root contract. A segment that is the prefix of a discovered contract
+  conflicts like two contracts with one prefix: the older contract keeps it.
+- Every other path returns `404` as before, including unmatched paths under a
+  root segment. A disabled root service's segments return `503`.
+- A root service's alternate host serves its own segments at the same paths,
+  `/X` for host `/X`, and `404` for any other path.
+- A root service's cookies stay within its segments: one whose path is
+  outside them, such as `Path=/`, is set once for each segment instead, so
+  a root service may own at most 16 segments. A cookie without an absolute
+  path, on a request for a root segment, gets that segment, whichever
+  service serves the path, since the browser would widen it to `/` for a
+  path such as `/config`.
+- A bindings entry whose prefix is one of the root's segments rejects the
+  root contract. A running gateway refuses such a reload while the root
+  service serves, keeps the active bindings, and tries the same content
+  again when the contracts change, so it applies once the routes have moved
+  out of the root contract. A new pod that would lose the root service to
+  it stays unready, so a rollout or scale-out stalls instead of serving
+  without it; a pod that was ready stays ready. `-report` and
+  `-check-contract` show the collision as the root's rejection.
+- A root service's `healthz` is an ordinary extra route,
+  `{"method": "GET", "path": "/healthz", "auth": "none"}`, which makes
+  `/healthz` one of its segments.
 
 ## Public paths and SDK names
 
@@ -613,7 +669,7 @@ rewrites:
   that reaches the target, not a literal sibling such as `/items/admin` for
   `/items/{id}`, an `internal` or unselected operation, or an extra route.
 - Every alias response carries `Link: <canonical path>; rel="successor-version"`:
-  the target's public path with the request's parameters. On a legacy host it
+  the target's public path with the request's parameters. On an alternate host it
   is an absolute URL on the canonical hostname.
 - An alias of an `internal` operation is denied with it, and one of an
   operation the service's `operations` leave out is refused like it.
@@ -823,7 +879,7 @@ block the others once the gateway is running.
   the contract removes it.
 - A service with no accepted contract, after a bad first contract, with no
   contract or after its `GatewayContract` was deleted, is not served:
-  - with a `bindings.services` entry, its prefix and legacy hosts fail closed
+  - with a `bindings.services` entry, its prefix and alternate hosts fail closed
     with `503` until a good contract arrives, exactly as on a fresh pod;
   - without one, nothing reserves its prefix, which returns `404` like any
     unknown path.
@@ -902,6 +958,7 @@ bindings entry without a contract:
   that the active snapshot routes, documents and denies.
 - `warnings` lists the service's rewrites that are denied although their
   target is served.
+- `segments` lists a root service's first path segments.
 
 The endpoint returns `503` during startup or drain. The chart's Role covers its own namespace. Allow the gateway's
 ServiceAccount to list and watch EndpointSlices in every other namespace named

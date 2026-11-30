@@ -585,17 +585,18 @@ func TestLoadBindingsAllowsPartialServiceEntries(t *testing.T) {
 		t.Fatalf("partial entries: %v", err)
 	}
 	for name, body := range map[string]string{
-		"bad prefix":    `{"hostname": "api.example.net", "services": {"a": {"prefix": "/A"}}}`,
-		"bad origin":    `{"hostname": "api.example.net", "services": {"a": {"origin": "http://example.com:80"}}}`,
-		"bad mount":     `{"hostname": "api.example.net", "services": {"a": {"mount": "/A/"}}}`,
-		"debug no pol.": `{"hostname": "api.example.net", "services": {"a": {"debugOrigin": "http://d.ns.svc.cluster.local:80"}}}`,
-		"legacy twice":  `{"hostname": "api.example.net", "services": {"a": {"legacyHosts": ["a.example.net"]}, "b": {"legacyHosts": ["a.example.net"]}}}`,
-		"default clash": `{"hostname": "api.example.net", "services": {"a": {}, "b": {"prefix": "/a"}}}`,
-		"forward":       `{"hostname": "api.example.net", "services": {"a": {"forwardRequestHeaders": ["X-Tenant"]}}}`,
-		"long response": `{"hostname": "api.example.net", "services": {"a": {"longResponsePaths": ["/x"]}}}`,
-		"upstream host": `{"hostname": "api.example.net", "services": {"a": {"upstreamHost": "not a host"}}}`,
-		"gateway extra": `{"hostname": "api.example.net", "services": {"a": {"extraRoutes": [{"method": "GET", "path": "/x", "auth": "gateway"}]}}}`,
-		"collision":     `{"hostname": "api.example.net", "services": {"a": {"prefix": "/x"}, "b": {"prefix": "/x"}}}`,
+		"bad prefix":        `{"hostname": "api.example.net", "services": {"a": {"prefix": "/A"}}}`,
+		"bad origin":        `{"hostname": "api.example.net", "services": {"a": {"origin": "http://example.com:80"}}}`,
+		"bad mount":         `{"hostname": "api.example.net", "services": {"a": {"mount": "/A/"}}}`,
+		"debug no pol.":     `{"hostname": "api.example.net", "services": {"a": {"debugOrigin": "http://d.ns.svc.cluster.local:80"}}}`,
+		"alternate twice":   `{"hostname": "api.example.net", "services": {"a": {"alternateHosts": ["a.example.net"]}, "b": {"alternateHosts": ["a.example.net"]}}}`,
+		"stale legacyHosts": `{"hostname": "api.example.net", "services": {"a": {"legacyHosts": ["a.example.net"]}}}`,
+		"default clash":     `{"hostname": "api.example.net", "services": {"a": {}, "b": {"prefix": "/a"}}}`,
+		"forward":           `{"hostname": "api.example.net", "services": {"a": {"forwardRequestHeaders": ["X-Tenant"]}}}`,
+		"long response":     `{"hostname": "api.example.net", "services": {"a": {"longResponsePaths": ["/x"]}}}`,
+		"upstream host":     `{"hostname": "api.example.net", "services": {"a": {"upstreamHost": "not a host"}}}`,
+		"gateway extra":     `{"hostname": "api.example.net", "services": {"a": {"extraRoutes": [{"method": "GET", "path": "/x", "auth": "gateway"}]}}}`,
+		"collision":         `{"hostname": "api.example.net", "services": {"a": {"prefix": "/x"}, "b": {"prefix": "/x"}}}`,
 	} {
 		if err := write(body); err == nil {
 			t.Errorf("%s was accepted", name)

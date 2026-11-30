@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -156,10 +158,13 @@ type snapshot struct {
 	// and proxies how its requests go upstream.
 	services map[string]serviceBinding
 	proxies  map[string]*serviceProxy
-	// owners maps each served prefix to its service, and legacyHosts each
-	// legacy host to its service's prefix.
-	owners      map[string]string
-	legacyHosts map[string]string
+	// owners maps each served prefix to its service, and alternateHosts each
+	// alternate host to its service's prefix.
+	owners         map[string]string
+	alternateHosts map[string]string
+	// root is the service with the prefix /.
+	root string
+
 	// unserved holds the prefixes of bound services with no accepted
 	// contract, which fail closed.
 	unserved map[string]bool
@@ -186,8 +191,8 @@ func (s *snapshot) routeTable() routeTable {
 	return s.table
 }
 
-func (s *snapshot) match(method, raw, decoded, legacyPrefix string) routeMatch {
-	return s.routeTable().matchRequest(method, raw, decoded, legacyPrefix)
+func (s *snapshot) match(method, raw, decoded, hostPrefix string) routeMatch {
+	return s.routeTable().matchRequest(method, raw, decoded, hostPrefix)
 }
 
 type routeParamsKey struct{}
@@ -246,7 +251,8 @@ func (g *gateway) build(compiled candidate) *snapshot {
 		contractServices: compiled.contractServices,
 		services:         compiled.services,
 		proxies:          make(map[string]*serviceProxy, len(compiled.services)),
-		owners:           make(map[string]string, len(compiled.services)),
+		owners:           maps.Clone(compiled.owners),
+		root:             compiled.root,
 		unserved:         make(map[string]bool, len(compiled.unserved)),
 		denied:           make(map[operationKey]bool, len(compiled.denied)),
 		passthrough:      make(map[operationKey]bool, len(compiled.passthrough)),
@@ -256,23 +262,35 @@ func (g *gateway) build(compiled candidate) *snapshot {
 		specYAML:         compiled.specYAML,
 		specJSON:         compiled.specJSON,
 	}
-	// A legacy host follows its service's prefix, which a contract can set,
+	// An alternate host follows its service's prefix, which a contract can set,
 	// and fails closed with it while the service has no accepted contract.
-	active.legacyHosts = make(map[string]string)
+	active.alternateHosts = make(map[string]string)
 	for name, binding := range g.bindings.Services {
 		prefix := binding.Prefix
 		if prefix == "" {
 			prefix = "/" + name
 		}
-		for _, host := range binding.LegacyHosts {
-			active.legacyHosts[host] = prefix
+		for _, host := range binding.AlternateHosts {
+			active.alternateHosts[host] = prefix
 		}
 	}
+	if active.owners == nil {
+		active.owners = make(map[string]string, len(compiled.services))
+	}
 	for name, binding := range compiled.services {
+		if binding.root() {
+			for _, segment := range slices.Sorted(maps.Keys(active.owners)) {
+				if active.owners[segment] == name {
+					binding.segments = append(binding.segments, segment)
+				}
+			}
+		}
 		active.proxies[name] = g.newServiceProxy(binding)
-		active.owners[binding.Prefix] = name
-		for _, host := range binding.LegacyHosts {
-			active.legacyHosts[host] = binding.Prefix
+		if !binding.root() {
+			active.owners[binding.Prefix] = name
+		}
+		for _, host := range binding.AlternateHosts {
+			active.alternateHosts[host] = binding.Prefix
 		}
 	}
 	for _, prefix := range compiled.unserved {
@@ -298,7 +316,7 @@ func (g *gateway) build(compiled candidate) *snapshot {
 }
 
 // serve verifies a request before it routes it. It must match a contract
-// operation or an extra route of the service its prefix (or legacy host)
+// operation or an extra route of the service its prefix (or alternate host)
 // names, by method and path, or it gets 404. A bound service without an
 // accepted contract gets 503.
 func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request) {
@@ -307,14 +325,14 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 		writeStatus(w, http.StatusServiceUnavailable)
 		return
 	}
-	legacyPrefix := ""
+	hostPrefix := ""
 	if r.Host != g.bindings.Hostname {
-		if legacyPrefix = active.legacyHosts[r.Host]; legacyPrefix == "" {
+		if hostPrefix = active.alternateHosts[r.Host]; hostPrefix == "" {
 			writeStatus(w, http.StatusNotFound)
 			return
 		}
 	}
-	if legacyPrefix == "" && path != "" && (path == g.bindings.OpenAPI.YAMLPath || path == g.bindings.OpenAPI.JSONPath) {
+	if hostPrefix == "" && path != "" && (path == g.bindings.OpenAPI.YAMLPath || path == g.bindings.OpenAPI.JSONPath) {
 		g.serveSpec(active, w, r, path == g.bindings.OpenAPI.JSONPath)
 		return
 	}
@@ -329,9 +347,29 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 	// credentials.
 	corsPreflight := r.Method == http.MethodOptions && requested != "" && requested != http.MethodOptions
 	prefix := routePrefix(path)
-	if legacyPrefix != "" {
-		prefix = legacyPrefix
-	} else if routePrefix(r.URL.Path) != prefix {
+	// matchPrefix is what the matcher puts before an alternate host's path.
+	matchPrefix := hostPrefix
+	switch {
+	case hostPrefix == rootPrefix:
+		// A root service's alternate host serves the root service's own first
+		// segments. The host names the service, so the first segment is
+		// matched decoded, as it was below a prefix.
+		matchPrefix = ""
+		if prefix = routePrefix(r.URL.Path); !pathSegment.MatchString(strings.TrimPrefix(prefix, "/")) {
+			writeStatus(w, http.StatusNotFound)
+			return
+		}
+		if active.root == "" {
+			writeStatus(w, http.StatusServiceUnavailable)
+			return
+		}
+		if active.owners[prefix] != active.root {
+			writeStatus(w, http.StatusNotFound)
+			return
+		}
+	case hostPrefix != "":
+		prefix = hostPrefix
+	case routePrefix(r.URL.Path) != prefix:
 		// The matcher decodes the path, so an encoded prefix such as
 		// /sh%6Fp/x would otherwise reach a service under /shop.
 		writeStatus(w, http.StatusNotFound)
@@ -348,7 +386,7 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 		return
 	}
 	owner := active.services[active.owners[prefix]]
-	match := active.match(method, path, r.URL.Path, legacyPrefix)
+	match := active.match(method, path, r.URL.Path, matchPrefix)
 	backendPreflight := false
 	if corsPreflight {
 		// On a backendCORS owner an OPTIONS operation is served as itself,
@@ -356,12 +394,12 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 		// path it serves, when the service that serves the path, which a
 		// rewrite can make another one, is backendCORS too. An alias's OPTIONS
 		// operation preflights like its target's, by the target's CORS mode.
-		options := active.match(http.MethodOptions, path, r.URL.Path, legacyPrefix)
+		options := active.match(http.MethodOptions, path, r.URL.Path, matchPrefix)
 		if options.route != nil && options.route.alias != nil && options.route.alias.derived {
 			// A derived OPTIONS alias stands only for the aliases it follows. A
 			// preflight for another method on the path is decided by that
 			// method's route, as if the derived alias did not exist.
-			target := active.match(requested, path, r.URL.Path, legacyPrefix)
+			target := active.match(requested, path, r.URL.Path, matchPrefix)
 			if target.route == nil || target.route.alias == nil || target.route.service != options.route.service ||
 				target.route.alias.successor != options.route.alias.successor {
 				if method == http.MethodOptions {
@@ -375,7 +413,7 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 		}
 		if owner.BackendCORS && (options.route != nil || options.denied || options.invalid || options.passthrough) {
 			match, method = options, http.MethodOptions
-		} else if target := active.match(requested, path, r.URL.Path, legacyPrefix); target.route != nil &&
+		} else if target := active.match(requested, path, r.URL.Path, matchPrefix); target.route != nil &&
 			!target.denied && !target.invalid && active.services[target.route.service].BackendCORS {
 			match, method, backendPreflight = target, requested, true
 		}
@@ -395,7 +433,13 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 			writeStatus(w, http.StatusNotFound)
 			return
 		}
-		g.announceAlias(w, registered.alias, match.params, legacyPrefix != "")
+		g.announceAlias(w, registered.alias, match.params, hostPrefix != "")
+	}
+	// A cookie without a path for a request to a root service's segment is
+	// scoped to that segment, whichever service serves the path.
+	rootSegment := ""
+	if hostPrefix == "" && active.root != "" && active.owners[prefix] == active.root {
+		rootSegment = prefix
 	}
 	proxy := active.proxies[registered.service]
 	upstreamMethod := ""
@@ -413,7 +457,7 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 	// Anonymous operations and backendAuth services leave authorization to
 	// the backend, with the caller's Authorization.
 	backendAuthorization := !registered.protected || proxy.binding.BackendAuth || backendPreflight
-	g.serveService(w, r, proxy, target, backendAuthorization, preflight, method, upstreamMethod)
+	g.serveService(w, r, proxy, target, backendAuthorization, preflight, method, upstreamMethod, rootSegment)
 }
 
 func main() {
@@ -548,7 +592,7 @@ func main() {
 	})
 	probes.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
 		snapshot := active.Load()
-		if snapshot == nil || draining.Load() {
+		if snapshot == nil || draining.Load() || !reload.ready.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}

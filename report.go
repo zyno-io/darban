@@ -58,6 +58,13 @@ func writeReport(w io.Writer, regs []registration, bindings upstreamBindings) (b
 			binding = bindings.Services[name]
 		}
 		fmt.Fprintf(w, "  transport: %s\n", transportSummary(binding))
+		if binding.root() {
+			var segments []string
+			if unit := report.accepted[name]; unit != nil {
+				segments = unit.segments
+			}
+			fmt.Fprintf(w, "  routing: prefix=%s segments=%s\n", rootPrefix, listOrDash(segments))
+		}
 		if outcome.rejection != "" {
 			fmt.Fprintf(w, "  rejected: %s\n", oneLine(outcome.rejection))
 		}
@@ -106,12 +113,13 @@ func writeReport(w io.Writer, regs []registration, bindings upstreamBindings) (b
 				}
 				public := "(outside mount)" + path
 				if suffix, mapped := strings.CutPrefix(path, binding.Mount); mapped && strings.HasPrefix(suffix, "/") {
-					public = binding.Prefix + suffix
+					public = binding.join(suffix)
 				}
 				key := operationKey{strings.ToUpper(method), public}
 				_, documented := document.Paths[public][method]
+				// A root service without a contract has no segments to close.
 				_, bound := bindings.Services[name]
-				result := reportOutcome(key, accepted, bound, table, compiled.services)
+				result := reportOutcome(key, accepted, bound && !binding.root(), table, compiled.services)
 				if disabled {
 					result = "503 disabled"
 				}
@@ -158,7 +166,13 @@ func writeReport(w io.Writer, regs []registration, bindings upstreamBindings) (b
 			if extra.protected {
 				auth = extraAuthGateway
 			}
-			lines = append(lines, fmt.Sprintf("%s %s %s extra auth=%s -> %s", extra.key.method, extra.key.path, name, auth, result))
+			// A route whose public path is its own (from) names its upstream path.
+			upstream := ""
+			base, subtree := strings.CutSuffix(extra.path, "/*")
+			if public, _ := unit.binding.publicPath(base); subtree && public+"/*" != extra.key.path || !subtree && public != extra.key.path {
+				upstream = " upstream=" + extra.path
+			}
+			lines = append(lines, fmt.Sprintf("%s %s %s extra auth=%s%s -> %s", extra.key.method, extra.key.path, name, auth, upstream, result))
 		}
 	}
 	// Lines sort by path: the second field, or the third of an ALIAS line.
@@ -265,9 +279,16 @@ func transportSummary(b serviceBinding) string {
 		}
 		return v
 	}
-	return fmt.Sprintf("origin=%s mount=%s upstreamHost=%s legacyHosts=%s longResponse=%s backendAuth=%v backendCORS=%v forwardRequestHeaders=%s debugOrigin=%s enabled=%v",
-		value(b.Origin), value(b.Mount), value(b.UpstreamHost), list(b.LegacyHosts), long, b.BackendAuth, b.BackendCORS,
+	return fmt.Sprintf("origin=%s mount=%s upstreamHost=%s alternateHosts=%s longResponse=%s backendAuth=%v backendCORS=%v forwardRequestHeaders=%s debugOrigin=%s enabled=%v",
+		value(b.Origin), value(b.Mount), value(b.UpstreamHost), list(b.AlternateHosts), long, b.BackendAuth, b.BackendCORS,
 		list(b.ForwardRequestHeaders), value(b.DebugOrigin), b.enabled())
+}
+
+func listOrDash(values []string) string {
+	if len(values) == 0 {
+		return "-"
+	}
+	return strings.Join(values, ",")
 }
 
 // summaryLabel turns an outcome such as "proxy auth=authz" into a summary

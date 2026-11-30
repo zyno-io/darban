@@ -106,6 +106,11 @@ type reconciler struct {
 	dropped     map[string]string
 	lastDropped []string
 	now         func() time.Time
+	// ready is set once a snapshot serves without losing a root service to
+	// a bindings collision, and is never cleared: a new pod that would lose
+	// it stays unready, so a rollout stalls instead of taking it down.
+	ready    atomic.Bool
+	lostRoot string
 }
 
 // classify sets each service's explicit state and reason. A bound service
@@ -142,9 +147,13 @@ func (r *reconciler) classify(report *compileReport) {
 			outcome.state = stateServingLastGood
 		default:
 			outcome.state = stateNotInstalled
-			if _, bound := bindings.Services[name]; bound {
+			if binding, bound := bindings.Services[name]; bound {
 				outcome.state = stateClosed
-				reason += "; its prefix returns 503 until a good contract is seen"
+				if binding.root() {
+					reason += "; its alternate hosts return 503, and its paths 404, until a good contract is seen"
+				} else {
+					reason += "; its prefix returns 503 until a good contract is seen"
+				}
 			}
 		}
 		if dropped := r.dropped[name]; dropped != "" {
@@ -212,6 +221,20 @@ func (r *reconciler) applyLocked() {
 		r.active.Store(r.gateway.build(compiled))
 		log.Printf("contract snapshot active revision=%s", compiled.revision)
 	}
+	if lost := report.lostRoot(); lost == "" {
+		r.ready.Store(true)
+	} else if !r.ready.Load() && lost != r.lostRoot {
+		log.Printf("staying unready: %s", strings.ReplaceAll(lost, "\n", " "))
+	}
+	r.lostRoot = report.lostRoot()
+}
+
+// activeRevision is the revision of the active snapshot, if any.
+func (r *reconciler) activeRevision() string {
+	if active := r.active.Load(); active != nil {
+		return active.revision
+	}
+	return ""
 }
 
 // logRejections logs each service's rejection when its message changes.

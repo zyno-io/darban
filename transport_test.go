@@ -145,7 +145,7 @@ func (r *transportRig) do(method, host, target string, headers http.Header) (*ht
 }
 
 func TestEveryKindOfRequestGetsTheSameTransport(t *testing.T) {
-	r := newTransportRig(t, serviceBinding{UpstreamHost: "shop.internal.example", LegacyHosts: []string{"shop.example.net"},
+	r := newTransportRig(t, serviceBinding{UpstreamHost: "shop.internal.example", AlternateHosts: []string{"shop.example.net"},
 		Prefix: "/shop", LongResponsePaths: []string{"/slow"}, LongResponseHeaderTimeout: "50ms",
 		ExtraRoutes: []extraRoute{{Method: "GET", Path: "/assets/*", Auth: extraAuthGateway}}})
 	caller := http.Header{"Authorization": {"Bearer x"}, "X-Trace": {"t-1"}, "X-Id": {"forged"}, "X-Id-Extra": {"forged"},
@@ -208,11 +208,11 @@ func TestEveryKindOfRequestGetsTheSameTransport(t *testing.T) {
 			t.Errorf("%s: %d, want the long-response timeout", name, res.Code)
 		}
 	}
-	// A legacy host keeps its Host and the backend's own paths.
+	// A alternate host keeps its Host and the backend's own paths.
 	res, upstream := r.do("GET", "shop.example.net", "/items/7", caller)
 	if res.Code != http.StatusTeapot || upstream.Host != "shop.example.net" || upstream.URL.Path != "/items/7" ||
 		upstream.Header.Get("X-Real-Ip") != "203.0.113.9" || res.Header().Get("Location") != "/items/next?step=2" {
-		t.Errorf("legacy host: %d %v %v", res.Code, upstream, res.Header())
+		t.Errorf("alternate host: %d %v %v", res.Code, upstream, res.Header())
 	}
 }
 
@@ -345,7 +345,7 @@ func TestServiceRejectsAPublicOrigin(t *testing.T) {
 }
 
 func TestEveryRequestIsVerifiedOnEveryHost(t *testing.T) {
-	r := newTransportRig(t, serviceBinding{Prefix: "/shop", LegacyHosts: []string{"shop.example.net"}, BackendAuth: true,
+	r := newTransportRig(t, serviceBinding{Prefix: "/shop", AlternateHosts: []string{"shop.example.net"}, BackendAuth: true,
 		ExtraRoutes: []extraRoute{{Method: "GET", Path: "/assets/*", Auth: extraAuthNone}}})
 	for _, test := range []struct {
 		method, host, target string
@@ -453,13 +453,13 @@ func TestBackendPreflightFollowsTheServiceThatServesThePath(t *testing.T) {
 
 func TestLoadRejectsSettingsDarbanWouldOverride(t *testing.T) {
 	bindings := contractOnlyBindings()
-	bindings.Services["shop"] = serviceBinding{LegacyHosts: []string{"shop.example.net"}}
+	bindings.Services["shop"] = serviceBinding{AlternateHosts: []string{"shop.example.net"}}
 	_, report := compile([]registration{clusterContract("shop", "/api/items", "listShop", "http://shop/api", "")}, bindings, nil)
-	if !strings.Contains(report.services["shop"].rejection, "legacyHosts") {
+	if !strings.Contains(report.services["shop"].rejection, "alternateHosts") {
 		t.Fatalf("shop %+v", report.services["shop"])
 	}
 	for name, body := range map[string]string{
-		"mount":    `{"hostname": "api.example.net", "services": {"a": {"mount": "/api", "legacyHosts": ["a.example.net"]}}}`,
+		"mount":    `{"hostname": "api.example.net", "services": {"a": {"mount": "/api", "alternateHosts": ["a.example.net"]}}}`,
 		"reserved": `{"hostname": "api.example.net", "openapi": {"yamlPath": "/docs/openapi.yaml"}, "services": {"docs": {}}}`,
 		"projected": `{"hostname": "api.example.net", "authz": "http://authz.fixtures.svc.cluster.local:80",
 			"authorization": {"path": "/authz", "responseHeaders": ["X-Forwarded-User"]}}`,

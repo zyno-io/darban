@@ -141,7 +141,7 @@ func TestProxiedRequestsReachTheOperationTSFRuns(t *testing.T) {
 			if random.Intn(2) == 0 {
 				parts = append(parts, []string{"v1", "items", "{f}"}[random.Intn(3)])
 			}
-			extra := extraRoute{methods[random.Intn(len(methods))], "/" + strings.Join(parts, "/") + "/*", extraAuthNone}
+			extra := extraRoute{methods[random.Intn(len(methods))], "/" + strings.Join(parts, "/") + "/*", extraAuthNone, ""}
 			if shape := extra.Method + pathShape(extra.Path); !extraShapes[shape] {
 				extraShapes[shape] = true
 				extras = append(extras, extra)

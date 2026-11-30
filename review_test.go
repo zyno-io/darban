@@ -116,12 +116,12 @@ func TestNeverServedServiceFailsClosed(t *testing.T) {
 	}
 }
 
-func TestDeletedContractFailsLegacyHostsClosed(t *testing.T) {
+func TestDeletedContractFailsAlternateHostsClosed(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
 	defer upstream.Close()
 	bindings := catalogBindings(upstream.URL)
 	catalog := bindings.Services["catalog"]
-	catalog.LegacyHosts = []string{"catalog.example.net"}
+	catalog.AlternateHosts = []string{"catalog.example.net"}
 	bindings.Services["catalog"] = catalog
 	g := newGateway(bindings)
 	var active atomic.Pointer[snapshot]
@@ -140,7 +140,7 @@ func TestDeletedContractFailsLegacyHostsClosed(t *testing.T) {
 		t.Fatalf("served: %d", got)
 	}
 	if got := probe("catalog.example.net", "/prices"); got != http.StatusNoContent {
-		t.Fatalf("served on the legacy host: %d", got)
+		t.Fatalf("served on the alternate host: %d", got)
 	}
 	for pass := 0; pass < 2; pass++ {
 		rec.apply(func() ([]registration, error) { return nil, nil })

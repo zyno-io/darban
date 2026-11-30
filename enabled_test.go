@@ -9,9 +9,9 @@ import (
 )
 
 func TestDisabledServiceServesNothing(t *testing.T) {
-	// shop is discovered; its entry only adds legacy hosts, extra routes and
+	// shop is discovered; its entry only adds alternate hosts, extra routes and
 	// enabled: false. front rewrites into it.
-	r := newTransportRig(t, serviceBinding{Prefix: "/shop", LegacyHosts: []string{"shop.example.net"}, Enabled: new(false),
+	r := newTransportRig(t, serviceBinding{Prefix: "/shop", AlternateHosts: []string{"shop.example.net"}, Enabled: new(false),
 		ExtraRoutes: []extraRoute{{Method: "GET", Path: "/assets/*", Auth: extraAuthNone}}})
 	for _, test := range []struct{ method, host, target string }{
 		{"GET", "api.example.net", "/shop/items/7"},

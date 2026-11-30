@@ -30,19 +30,30 @@ type contractRejection struct {
 // count the public operation keys under the service's prefix that the active
 // snapshot routes, documents and denies.
 type contractStatus struct {
-	Service       string             `json:"service"`
-	Serving       string             `json:"serving"`
-	Rejected      bool               `json:"rejected"`
-	Missing       bool               `json:"missing,omitempty"`
-	State         string             `json:"state"`
-	Reason        string             `json:"reason,omitempty"`
-	Enabled       bool               `json:"enabled"`
-	Publish       bool               `json:"publish"`
-	Routes        int                `json:"routes"`
-	Documented    int                `json:"documented"`
-	Denied        int                `json:"denied"`
-	Warnings      []string           `json:"warnings,omitempty"`
+	Service    string   `json:"service"`
+	Serving    string   `json:"serving"`
+	Rejected   bool     `json:"rejected"`
+	Missing    bool     `json:"missing,omitempty"`
+	State      string   `json:"state"`
+	Reason     string   `json:"reason,omitempty"`
+	Enabled    bool     `json:"enabled"`
+	Publish    bool     `json:"publish"`
+	Routes     int      `json:"routes"`
+	Documented int      `json:"documented"`
+	Denied     int      `json:"denied"`
+	Warnings   []string `json:"warnings,omitempty"`
+	// Segments are the first path segments a service with the prefix / owns.
+	Segments []string `json:"segments,omitempty"`
+	// ExtraRoutes are the service's extra routes, by public path and the
+	// upstream path each is sent to.
+	ExtraRoutes   []extraRouteStatus `json:"extraRoutes,omitempty"`
 	LastRejection *contractRejection `json:"lastRejection,omitempty"`
+}
+
+type extraRouteStatus struct {
+	Method       string `json:"method"`
+	Path         string `json:"path"`
+	UpstreamPath string `json:"upstreamPath"`
 }
 
 type contractStatusStore struct {
@@ -58,7 +69,10 @@ func (s *contractStatusStore) update(report compileReport, now time.Time) {
 		entry := contractStatus{Service: name, Serving: outcome.serving, Rejected: outcome.rejection != "", Missing: outcome.missing,
 			State: outcome.state, Reason: outcome.reason, Enabled: outcome.enabled, Publish: outcome.publish,
 			Routes: outcome.counts.routes, Documented: outcome.counts.documented, Denied: outcome.counts.denied,
-			Warnings: outcome.warnings}
+			Warnings: outcome.warnings, Segments: outcome.segments}
+		for _, extra := range outcome.extras {
+			entry.ExtraRoutes = append(entry.ExtraRoutes, extraRouteStatus{extra.key.method, extra.key.path, extra.path})
+		}
 		previous := s.services[name]
 		entry.LastRejection = previous.LastRejection
 		if entry.Rejected && !(previous.Rejected && previous.LastRejection != nil && previous.LastRejection.Message == outcome.rejection) {

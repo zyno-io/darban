@@ -119,8 +119,12 @@ func (c contractCheck) run(w io.Writer, bindings upstreamBindings) error {
 			return fmt.Errorf("service %s: alias %s %s is refused: bindings.services.%s.operations leaves its operation out", c.service, from.method, from.path, c.service)
 		}
 	}
-	_, err = fmt.Fprintf(w, "contract %s ok: routes=%d documented=%d denied=%d aliases=%d%s\n",
-		c.service, outcome.counts.routes, outcome.counts.documented, outcome.counts.denied, aliases, note)
+	segments := ""
+	if len(outcome.segments) > 0 {
+		segments = " segments=" + strings.Join(outcome.segments, ",")
+	}
+	_, err = fmt.Fprintf(w, "contract %s ok: routes=%d documented=%d denied=%d aliases=%d%s%s\n",
+		c.service, outcome.counts.routes, outcome.counts.documented, outcome.counts.denied, aliases, segments, note)
 	return err
 }
 

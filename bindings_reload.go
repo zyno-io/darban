@@ -97,6 +97,9 @@ func (r *reconciler) reloadBindings(next upstreamBindings, revision string, now 
 		return nil, err
 	}
 	next.requireAuthz = previous.bindings.requireAuthz
+	if err := r.keepsRootService(next); err != nil {
+		return nil, err
+	}
 	r.gateway = previous.withBindings(next, revision, now)
 	r.lastDropped = nil
 	if r.load != nil {
@@ -114,6 +117,45 @@ func (r *reconciler) reloadBindings(next upstreamBindings, revision string, now 
 	return warnings, nil
 }
 
+// rootLossError is bindings refused because they would stop the root
+// service. It depends on the contracts too, so the same content is tried
+// again once the contracts change.
+type rootLossError struct{ error }
+
+func (e rootLossError) Unwrap() error { return e.error }
+
+// keepsRootService refuses bindings that would take a serving root service
+// off its contract, such as an entry whose prefix is one of its segments: a
+// root service serves many modules, so the change fails instead, and the
+// active bindings stay.
+func (r *reconciler) keepsRootService(next upstreamBindings) error {
+	var roots []string
+	for name, unit := range r.lastGood {
+		if unit.binding.root() {
+			roots = append(roots, name)
+		}
+	}
+	if len(roots) == 0 || r.load == nil {
+		return nil
+	}
+	regs, err := r.load()
+	if err != nil {
+		return retryableError{err}
+	}
+	_, report := compile(regs, next, r.lastGood)
+	for _, name := range roots {
+		if report.accepted[name] != nil {
+			continue
+		}
+		reason := report.dropped[name]
+		if reason == "" {
+			reason = report.services[name].rejection
+		}
+		return rootLossError{fmt.Errorf("the bindings would stop the root service %s: %s", name, reason)}
+	}
+	return nil
+}
+
 // watchBindings reads the bindings file every interval and reloads it when
 // its content changes. A file that does not parse, validate or hot-swap is
 // logged and reported once per revision, and the active bindings stay.
@@ -126,6 +168,9 @@ func (r *reconciler) watchBindings(ctx context.Context, path string, local bool,
 	// current is the active revision. failed is a revision whose content was
 	// rejected, which is not tried again; reported is the last error logged.
 	current, failed, reported := revision, "", ""
+	// failedAt is the snapshot revision a root-loss refusal was made against;
+	// the refused content is tried again once the contracts change it.
+	failedAt := ""
 	for {
 		select {
 		case <-ctx.Done():
@@ -142,7 +187,7 @@ func (r *reconciler) watchBindings(ctx context.Context, path string, local bool,
 			}
 			continue
 		}
-		if next != "" && next == failed {
+		if next != "" && next == failed && (failedAt == "" || failedAt == r.activeRevision()) {
 			continue
 		}
 		now := time.Now()
@@ -159,8 +204,13 @@ func (r *reconciler) watchBindings(ctx context.Context, path string, local bool,
 			// does not depend on the content is tried again; both are logged
 			// once per message.
 			var retry retryableError
+			var rootLoss rootLossError
+			failedAt = ""
 			if next != "" && !errors.As(err, &retry) {
 				failed = next
+				if errors.As(err, &rootLoss) {
+					failedAt = r.activeRevision()
+				}
 			}
 			if message := next + " " + err.Error(); message != reported {
 				log.Printf("bindings reload rejected, keeping revision %s: %v", short(current), err)

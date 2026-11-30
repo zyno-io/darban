@@ -141,9 +141,13 @@ func readAliases(op map[string]any) ([]operationAlias, error) {
 // them and adds the rest. Every field is optional.
 type serviceBinding struct {
 	// Origin, Mount and Prefix override the contract's spec.upstream and
-	// spec.prefix. Prefix defaults to /<name>.
-	Origin      string
-	Prefix      string
+	// spec.prefix. Prefix defaults to /<name>. A prefix of / mounts the
+	// service at the root: it owns the first path segments its routes use.
+	Origin string
+	Prefix string
+	// segments are a served root service's first path segments, set when
+	// the snapshot is built, so its cookies stay within them.
+	segments    []string
 	Mount       string
 	DebugOrigin string
 	// Operations narrows the contract to the listed operations.
@@ -151,7 +155,7 @@ type serviceBinding struct {
 	// ExtraRoutes are paths the service serves that its contract cannot
 	// declare, such as probes, static assets and event streams.
 	ExtraRoutes []extraRoute `json:",omitempty"`
-	// Enabled defaults to true. False serves nothing: the prefix and legacy
+	// Enabled defaults to true. False serves nothing: the prefix and alternate
 	// hosts return 503 and the operations leave the document, while the
 	// contract is still validated and keeps its prefix.
 	Enabled *bool `json:",omitempty"`
@@ -161,10 +165,10 @@ type serviceBinding struct {
 	// Title names the service's tag group in the document; it defaults to
 	// the title-cased service name.
 	Title string `json:",omitempty"`
-	// UpstreamHost replaces the Host header sent upstream. LegacyHosts are
-	// hostnames the service used to serve, which reach it without the prefix.
-	UpstreamHost string   `json:",omitempty"`
-	LegacyHosts  []string `json:",omitempty"`
+	// UpstreamHost replaces the Host header sent upstream. AlternateHosts are
+	// other hostnames that reach the service without the prefix.
+	UpstreamHost   string   `json:",omitempty"`
+	AlternateHosts []string `json:",omitempty"`
 	// BackendAuth leaves every operation's authorization to the backend.
 	// ForwardRequestHeaders are caller headers such a backend gets although
 	// they name an identity, such as tenant selectors.
@@ -181,6 +185,31 @@ type serviceBinding struct {
 // published reports whether the service's operations are documented.
 func (b serviceBinding) published() bool { return b.Publish == nil || *b.Publish }
 
+// rootPrefix is the prefix of a service mounted at the root.
+const rootPrefix = "/"
+
+// root reports whether the service is mounted at the root.
+func (b serviceBinding) root() bool { return b.Prefix == rootPrefix }
+
+// join returns the public path of a path below the prefix.
+func (b serviceBinding) join(suffix string) string {
+	if b.root() {
+		if suffix == "" {
+			return rootPrefix
+		}
+		return suffix
+	}
+	return b.Prefix + suffix
+}
+
+// owns reports whether a public path is below the prefix.
+func (b serviceBinding) owns(path string) bool {
+	if b.root() {
+		return len(path) > 1 && strings.HasPrefix(path, "/")
+	}
+	return strings.HasPrefix(path, b.Prefix+"/")
+}
+
 // enabled reports whether the service serves traffic.
 func (b serviceBinding) enabled() bool { return b.Enabled == nil || *b.Enabled }
 
@@ -188,13 +217,18 @@ func (b serviceBinding) enabled() bool { return b.Enabled == nil || *b.Enabled }
 // because a contract can supply them, so only present ones are checked. A
 // binding that came from the bindings file also checks its origins.
 func (b serviceBinding) validate(name string, bindings upstreamBindings, local, checkOrigins bool) error {
-	if !serviceName.MatchString(name) || (b.Prefix != "" && !prefixPath.MatchString(b.Prefix)) ||
+	if !serviceName.MatchString(name) || (b.Prefix != "" && b.Prefix != rootPrefix && !prefixPath.MatchString(b.Prefix)) ||
 		(b.Mount != "" && !literalPath.MatchString(b.Mount)) {
 		return fmt.Errorf("invalid service binding %q", name)
 	}
 	extras := make(map[operationKey]bool, len(b.ExtraRoutes))
 	for _, extra := range b.ExtraRoutes {
+		// A rewritten route's public path is checked against every route
+		// when its contract is compiled; here only routes without one.
 		key := operationKey{extra.Method, pathShape(extra.Path)}
+		if extra.From != "" {
+			key.path = "from " + pathShape(extra.From)
+		}
 		if extras[key] {
 			return fmt.Errorf("service %q: duplicate or same-shape extra route %s %s", name, extra.Method, extra.Path)
 		}
@@ -227,9 +261,9 @@ func (b serviceBinding) validate(name string, bindings upstreamBindings, local, 
 	if b.UpstreamHost != "" && !dnsName.MatchString(b.UpstreamHost) {
 		return fmt.Errorf("service %q: invalid upstreamHost %q", name, b.UpstreamHost)
 	}
-	for _, host := range b.LegacyHosts {
+	for _, host := range b.AlternateHosts {
 		if !dnsName.MatchString(host) || host == bindings.Hostname {
-			return fmt.Errorf("service %q: invalid legacy host %q", name, host)
+			return fmt.Errorf("service %q: invalid alternate host %q", name, host)
 		}
 	}
 	if b.LongResponseHeaderTimeout != "" || len(b.LongResponsePaths) > 0 {
@@ -294,6 +328,10 @@ type extraRoute struct {
 	Method string
 	Path   string
 	Auth   string
+	// From, when set, is the route's public path, as a rewrite's from.path:
+	// the full path, under the service's prefix. Path stays the upstream path. Without From, the public path
+	// is Path with the mount mapped to the prefix.
+	From string `json:",omitempty"`
 }
 
 const (
@@ -320,6 +358,18 @@ func (e extraRoute) validate(binding serviceBinding, bindings upstreamBindings) 
 	if _, ok := binding.publicPath(base); !ok {
 		return fmt.Errorf("extra route %s %s is outside the mount %q", e.Method, e.Path, binding.Mount)
 	}
+	if e.From != "" {
+		// The public path matches like the upstream one: the same subtree,
+		// and the parameters filled in by name, as for aliases.
+		from, fromSubtree := strings.CutSuffix(e.From, "/*")
+		_, subtree := strings.CutSuffix(e.Path, "/*")
+		switch {
+		case !templatePath(from) || fromSubtree != subtree:
+			return fmt.Errorf("extra route %s %s: from %s must be an operation path, ending in /* exactly when path does", e.Method, e.Path, e.From)
+		case !slices.Equal(templateParameters(from), templateParameters(base)):
+			return fmt.Errorf("extra route %s %s: from %s must have the same parameter names", e.Method, e.Path, e.From)
+		}
+	}
 	return nil
 }
 
@@ -331,7 +381,7 @@ func (b serviceBinding) publicPath(path string) (string, bool) {
 	if !ok || !templatePath(suffix) {
 		return "", false
 	}
-	return b.Prefix + suffix, true
+	return b.join(suffix), true
 }
 
 type upstreamBindings struct {
@@ -351,6 +401,35 @@ type upstreamBindings struct {
 	// authorize when authz is unset. It is set when the gateway serves
 	// traffic, and not for -print-spec or -report, which need no authorizer.
 	requireAuthz bool
+	// claims maps each first path segment that the bindings reserve, as a
+	// service's prefix or for Darban itself, to its owner.
+	// compile sets it; a root service's segments must avoid them.
+	claims map[string]segmentClaim
+}
+
+// segmentClaim is what reserves a first path segment: a service (empty for
+// Darban's own paths) and how.
+type segmentClaim struct {
+	service, reason string
+}
+
+// bindingClaims lists the first path segments the bindings reserve.
+func bindingClaims(bindings upstreamBindings) map[string]segmentClaim {
+	claims := make(map[string]segmentClaim)
+	for segment, reason := range reservedPrefixes(bindings) {
+		claims[segment] = segmentClaim{"", reason}
+	}
+	for _, name := range slices.Sorted(maps.Keys(bindings.Services)) {
+		binding := bindings.Services[name]
+		prefix := binding.Prefix
+		if prefix == "" {
+			prefix = "/" + name
+		}
+		if prefix != rootPrefix {
+			claims[prefix] = segmentClaim{name, "the prefix of bindings.services." + name}
+		}
+	}
+	return claims
 }
 
 type openAPIConfig struct {
@@ -613,6 +692,11 @@ type candidate struct {
 	extras      []compiledOperation
 	// services holds the effective binding of every assembled service.
 	services map[string]serviceBinding
+	// root is the service with the prefix /, if any, and owners maps each
+	// served prefix, and each first segment of the root service, to its
+	// service.
+	root   string
+	owners map[string]string
 	// aliasWarnings holds, by owning service, why a rewrite of that service is
 	// denied although its target is served. It never rejects a contract.
 	aliasWarnings map[string][]string
@@ -728,6 +812,7 @@ func parseBindings(raw []byte, path string, local, readCA bool) (upstreamBinding
 	}
 	prefixes := make(map[string]string)
 	hosts := make(map[string]string)
+	roots := 0
 	for _, name := range slices.Sorted(maps.Keys(bindings.Services)) {
 		binding := bindings.Services[name]
 		if err := binding.validate(name, bindings, local, true); err != nil {
@@ -737,19 +822,24 @@ func parseBindings(raw []byte, path string, local, readCA bool) (upstreamBinding
 		if prefix == "" {
 			prefix = "/" + name
 		}
+		if prefix == rootPrefix {
+			if roots++; roots > 1 {
+				return bindings, errors.New("at most one service may have the prefix /")
+			}
+		}
 		if other, exists := prefixes[prefix]; exists {
 			return bindings, fmt.Errorf("prefix collision between %q and %q", other, name)
 		}
 		if reason, reserved := reservedPrefixes(bindings)[prefix]; reserved {
 			return bindings, fmt.Errorf("service %q: prefix %s collides with %s", name, prefix, reason)
 		}
-		if binding.Mount != "" && len(binding.LegacyHosts) > 0 {
-			return bindings, fmt.Errorf("service %q: legacyHosts need an upstream without a mount", name)
+		if binding.Mount != "" && len(binding.AlternateHosts) > 0 {
+			return bindings, fmt.Errorf("service %q: alternateHosts need an upstream without a mount", name)
 		}
 		prefixes[prefix] = name
-		for _, host := range binding.LegacyHosts {
+		for _, host := range binding.AlternateHosts {
 			if other, exists := hosts[host]; exists {
-				return bindings, fmt.Errorf("legacy host %q belongs to both %q and %q", host, other, name)
+				return bindings, fmt.Errorf("alternate host %q belongs to both %q and %q", host, other, name)
 			}
 			hosts[host] = name
 		}
@@ -1494,7 +1584,7 @@ func readOperations(service string, source sourceDoc, binding serviceBinding, fa
 			// template can capture it.
 			if visibility == visibilityInternal {
 				if suffix, ok := strings.CutPrefix(path, binding.Mount); ok && strings.HasPrefix(suffix, "/") {
-					*denied = append(*denied, operationKey{strings.ToUpper(key), binding.Prefix + suffix})
+					*denied = append(*denied, operationKey{strings.ToUpper(key), binding.join(suffix)})
 				}
 			}
 			publicPath, mapped := binding.publicPath(path)
@@ -1520,7 +1610,7 @@ func readOperations(service string, source sourceDoc, binding serviceBinding, fa
 				if err != nil {
 					return fmt.Errorf("%s %s: %w", key, path, err)
 				}
-				from := operationKey{strings.ToUpper(key), binding.Prefix + alias.Path}
+				from := operationKey{strings.ToUpper(key), binding.join(alias.Path)}
 				if _, exists := aliases[from]; exists {
 					return fmt.Errorf("duplicate alias %s %s", from.method, from.path)
 				}
@@ -1530,7 +1620,7 @@ func readOperations(service string, source sourceDoc, binding serviceBinding, fa
 				// Like an internal operation, an unselected one counts as written,
 				// even when its path is not a valid template.
 				if suffix, ok := strings.CutPrefix(path, binding.Mount); ok && strings.HasPrefix(suffix, "/") && visibility != visibilityInternal {
-					*passthrough = append(*passthrough, operationKey{strings.ToUpper(key), binding.Prefix + suffix})
+					*passthrough = append(*passthrough, operationKey{strings.ToUpper(key), binding.join(suffix)})
 				}
 				continue
 			}
@@ -1650,6 +1740,9 @@ type serviceUnit struct {
 	denied            []operationKey
 	passthrough       []operationKey
 	extras            []compiledOperation
+	// segments lists the first path segments a root service's routes use,
+	// which it owns like a prefix.
+	segments []string
 }
 
 const (
@@ -1680,6 +1773,10 @@ type serviceOutcome struct {
 	publish bool
 	enabled bool
 	counts  serviceCounts
+	// segments are a root service's first path segments.
+	segments []string
+	// extras are the service's extra routes, public and upstream paths.
+	extras []compiledOperation
 }
 
 // compileReport describes what compile did with each service. accepted holds
@@ -1692,6 +1789,20 @@ type compileReport struct {
 	// dropped describes each last-good unit that no longer compiles with the
 	// bindings, which the service lost.
 	dropped map[string]string
+	// rootCollisions holds, by service, why a root contract is rejected or
+	// dropped because a bindings entry claims one of its segments.
+	rootCollisions map[string]string
+}
+
+// lostRoot describes a root service that has no accepted contract because a
+// bindings entry claims one of its segments, or is empty.
+func (r compileReport) lostRoot() string {
+	for _, name := range slices.Sorted(maps.Keys(r.rootCollisions)) {
+		if r.accepted[name] == nil {
+			return r.rootCollisions[name]
+		}
+	}
+	return ""
 }
 
 // registrationDigest identifies everything a compiled unit depends on: the
@@ -1711,6 +1822,13 @@ func registrationDigest(reg registration, binding serviceBinding, bindings upstr
 	global.Services = nil
 	encoded, _ = json.Marshal(global)
 	fmt.Fprintf(hash, " %s", encoded)
+	if binding.root() {
+		// A root service's segments are checked against the other services'
+		// prefixes, which change with the bindings.
+		for _, segment := range slices.Sorted(maps.Keys(bindings.claims)) {
+			fmt.Fprintf(hash, " claim %s %s", segment, bindings.claims[segment].service)
+		}
+	}
 	var digest [sha256.Size]byte
 	copy(digest[:], hash.Sum(nil))
 	return digest
@@ -1751,11 +1869,19 @@ func compileService(reg registration, binding serviceBinding, bindings upstreamB
 			}
 		}
 	}
+	rewritten := make(map[operationKey]bool)
 	for _, extra := range binding.ExtraRoutes {
 		base, subtree := strings.CutSuffix(extra.Path, "/*")
 		public, _ := binding.publicPath(base)
 		if subtree {
 			public, base = public+"/*", base+"/*"
+		}
+		if extra.From != "" {
+			if !binding.owns(extra.From) {
+				return nil, fmt.Errorf("extra route %s %s: from %s is outside the prefix %s", extra.Method, extra.Path, extra.From, binding.Prefix)
+			}
+			public = extra.From
+			rewritten[operationKey{extra.Method, public}] = true
 		}
 		unit.extras = append(unit.extras, compiledOperation{operationKey{extra.Method, public}, reg.serviceName, base, extra.Auth == extraAuthGateway, nil})
 	}
@@ -1764,7 +1890,7 @@ func compileService(reg registration, binding serviceBinding, bindings upstreamB
 		// A rewrite into a service that is not served, or not known at all, is
 		// denied when the units are assembled. Rejecting it here would let one
 		// service's contract deletion take another service offline.
-		if !serviceName.MatchString(rule.To.ServiceName) || !templatePath(rule.To.Path) || !strings.HasPrefix(from.path, binding.Prefix+"/") ||
+		if !serviceName.MatchString(rule.To.ServiceName) || !templatePath(rule.To.Path) || !binding.owns(from.path) ||
 			!templatePath(from.path) {
 			return nil, errors.New("rewrite outside its registered service bindings")
 		}
@@ -1786,6 +1912,9 @@ func compileService(reg registration, binding serviceBinding, bindings upstreamB
 	if err := checkAliasShapes(unit); err != nil {
 		return nil, err
 	}
+	if err := checkRewrittenExtras(unit, rewritten); err != nil {
+		return nil, err
+	}
 	for from, alias := range unit.aliases {
 		if alias.unselected {
 			unit.passthrough = append(unit.passthrough, from)
@@ -1796,8 +1925,79 @@ func compileService(reg registration, binding serviceBinding, bindings upstreamB
 			delete(unit.aliases, from)
 		}
 	}
+	if binding.root() {
+		if unit.segments, err = rootSegments(unit, bindings); err != nil {
+			return nil, err
+		}
+	}
 	return unit, nil
 }
+
+// maxRootSegments bounds a root service's segments, since a cookie for a
+// path outside them is set once for each.
+const maxRootSegments = 16
+
+// rootSegments returns the first path segments of every route of a root
+// service: its operations (internal and unselected ones included), aliases
+// and extra routes. Each must be a literal, so the service cannot capture
+// another service's prefix, and none may be reserved by the bindings.
+func rootSegments(unit *serviceUnit, bindings upstreamBindings) ([]string, error) {
+	segments := make(map[string]bool)
+	// Routed paths are operation paths, so their first segment is a literal
+	// or a parameter. Denied and unselected ones are taken as written: any
+	// first segment without a template, such as items:batch, and / itself,
+	// which no route can reach, are fine.
+	add := func(key operationKey, routed bool) error {
+		segment := routePrefix(key.path)
+		switch {
+		case !routed && key.path == "/":
+			return nil
+		case strings.Contains(segment, "{") || routed && !pathSegment.MatchString(segment[1:]):
+			return fmt.Errorf("%s %s: a service with the prefix / needs a literal first path segment", key.method, key.path)
+		}
+		segments[segment] = true
+		return nil
+	}
+	routed := slices.Collect(maps.Keys(unit.native))
+	routed = append(routed, slices.Collect(maps.Keys(unit.aliases))...)
+	for _, extra := range unit.extras {
+		routed = append(routed, extra.key)
+	}
+	slices.SortFunc(routed, compareOperationKeys)
+	for _, key := range routed {
+		if err := add(key, unit.native[key].visibility != visibilityInternal); err != nil {
+			return nil, err
+		}
+	}
+	written := append(slices.Clone(unit.denied), unit.passthrough...)
+	slices.SortFunc(written, compareOperationKeys)
+	for _, key := range written {
+		if err := add(key, false); err != nil {
+			return nil, err
+		}
+	}
+	sorted := slices.Sorted(maps.Keys(segments))
+	if len(sorted) > maxRootSegments {
+		return nil, fmt.Errorf("a service with the prefix / may own at most %d first path segments, not %d", maxRootSegments, len(sorted))
+	}
+	for _, segment := range sorted {
+		if claim, taken := bindings.claims[segment]; taken {
+			err := fmt.Errorf("path segment %s collides with %s", segment, claim.reason)
+			if claim.service != "" {
+				return nil, &rootCollisionError{fmt.Errorf("%w; move those routes out of the root contract before that bindings entry claims it", err)}
+			}
+			return nil, err
+		}
+	}
+	return sorted, nil
+}
+
+// rootCollisionError is a root contract rejected because a bindings entry
+// claims one of its segments. A gateway that would lose its root service to
+// it stays unready (see reconciler.ready) or refuses the bindings.
+type rootCollisionError struct{ error }
+
+func (e *rootCollisionError) Unwrap() error { return e.error }
 
 var rewriteMethods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"}
 
@@ -1849,6 +2049,40 @@ func checkAliasShapes(unit *serviceUnit) error {
 	return nil
 }
 
+// checkRewrittenExtras rejects an extra route with its own public path (From)
+// whose method and path shape is that of any operation, internal and
+// unselected ones included, alias or other extra route, as for aliases. An
+// extra route without one keeps today's rule: an operation of the same shape
+// keeps its path.
+func checkRewrittenExtras(unit *serviceUnit, rewritten map[operationKey]bool) error {
+	if len(rewritten) == 0 {
+		return nil
+	}
+	others := slices.Collect(maps.Keys(unit.native))
+	others = append(others, unit.denied...)
+	others = append(others, unit.passthrough...)
+	others = append(others, slices.Collect(maps.Keys(unit.aliases))...)
+	for _, extra := range unit.extras {
+		others = append(others, extra.key)
+	}
+	for _, key := range slices.SortedFunc(maps.Keys(rewritten), compareOperationKeys) {
+		shape := pathShape(key.path)
+		seen := false
+		for _, other := range others {
+			if other.method != key.method || pathShape(other.path) != shape {
+				continue
+			}
+			// The route itself is listed once among the extra routes.
+			if other == key && !seen && slices.ContainsFunc(unit.extras, func(e compiledOperation) bool { return e.key == key }) {
+				seen = true
+				continue
+			}
+			return fmt.Errorf("extra route %s %s has the same path shape as the route %s %s", key.method, key.path, other.method, other.path)
+		}
+	}
+	return nil
+}
+
 // compile builds one candidate from per-service contracts. Every contract is a
 // candidate: its effective binding comes from the contract, with the bindings
 // entry as the fallback. A service whose contract is invalid, resolves to no
@@ -1860,6 +2094,7 @@ func compile(regs []registration, bindings upstreamBindings, lastGood map[string
 	if bindings.DefaultVisibility != nil {
 		defaultVisibility = *bindings.DefaultVisibility
 	}
+	bindings.claims = bindingClaims(bindings)
 	report := compileReport{services: make(map[string]serviceOutcome), overrides: make(map[string]string)}
 	sorted := slices.SortedStableFunc(slices.Values(regs), func(a, b registration) int {
 		return strings.Compare(a.serviceName, b.serviceName)
@@ -1913,7 +2148,7 @@ func compile(regs []registration, bindings upstreamBindings, lastGood map[string
 	}
 	effectiveBindings := bindings
 	effectiveBindings.Services = effective
-	lastGood, report.dropped = refreshUnits(lastGood, bindings, effectiveBindings, defaultVisibility)
+	lastGood, report.dropped, report.rootCollisions = refreshUnits(lastGood, bindings, effectiveBindings, defaultVisibility)
 	for _, reg := range sorted {
 		name := reg.serviceName
 		binding, ok := resolved[name]
@@ -1927,6 +2162,12 @@ func compile(regs []registration, bindings upstreamBindings, lastGood map[string
 		unit, err := compileService(reg, binding, effectiveBindings, defaultVisibility)
 		if err != nil {
 			rejected[name] = fmt.Sprintf("service %s: %v", name, err)
+			if collision := (*rootCollisionError)(nil); errors.As(err, &collision) {
+				if report.rootCollisions == nil {
+					report.rootCollisions = make(map[string]string)
+				}
+				report.rootCollisions[name] = rejected[name]
+			}
 			continue
 		}
 		current[name] = unit
@@ -1959,12 +2200,21 @@ func compile(regs []registration, bindings upstreamBindings, lastGood map[string
 			outcome.warnings = slices.Sorted(slices.Values(out.aliasWarnings[name]))
 		}
 		outcome.publish, outcome.enabled = binding.published(), binding.enabled()
+		if unit := accepted[name]; unit != nil {
+			outcome.segments = unit.segments
+			outcome.extras = unit.extras
+		}
 		report.services[name] = outcome
 	}
-	// A disabled service's prefix, and so its legacy hosts, return 503.
+	// A disabled service's prefix, and so its alternate hosts, return 503.
+	// A root service's segments do the same.
 	for _, name := range slices.Sorted(maps.Keys(accepted)) {
 		if binding := accepted[name].binding; !binding.enabled() {
-			out.unserved = append(out.unserved, binding.Prefix)
+			if binding.root() {
+				out.unserved = append(out.unserved, accepted[name].segments...)
+			} else {
+				out.unserved = append(out.unserved, binding.Prefix)
+			}
 		}
 	}
 	// Only bindings entries declare that a service must have a contract, so
@@ -1976,11 +2226,14 @@ func compile(regs []registration, bindings upstreamBindings, lastGood map[string
 			report.services[name] = serviceOutcome{serving: servingNone, missing: true, publish: binding.published(), enabled: binding.enabled()}
 		}
 		if accepted[name] == nil {
+			// A root service without a contract has no segments to close.
 			prefix := binding.Prefix
 			if prefix == "" {
 				prefix = "/" + name
 			}
-			out.unserved = append(out.unserved, prefix)
+			if prefix != rootPrefix {
+				out.unserved = append(out.unserved, prefix)
+			}
 		}
 	}
 	return out, report
@@ -1990,9 +2243,10 @@ func compile(regs []registration, bindings upstreamBindings, lastGood map[string
 // bindings it depends on changed, so that a service kept on its last good
 // contract follows new bindings too. A unit that no longer compiles is
 // dropped, as if it had never been accepted, and described in dropped.
-func refreshUnits(units map[string]*serviceUnit, bindings, effective upstreamBindings, defaultVisibility operationVisibility) (map[string]*serviceUnit, map[string]string) {
-	var out map[string]*serviceUnit
-	var dropped map[string]string
+//
+// collisions holds, of those, the root services a bindings entry took a
+// segment from.
+func refreshUnits(units map[string]*serviceUnit, bindings, effective upstreamBindings, defaultVisibility operationVisibility) (out map[string]*serviceUnit, dropped, collisions map[string]string) {
 	for _, name := range slices.Sorted(maps.Keys(units)) {
 		unit := units[name]
 		binding, _, err := resolveBinding(unit.reg, bindings)
@@ -2012,14 +2266,20 @@ func refreshUnits(units map[string]*serviceUnit, bindings, effective upstreamBin
 				dropped = make(map[string]string)
 			}
 			dropped[name] = fmt.Sprintf("service %s: last good contract no longer compiles with the bindings: %v", name, err)
+			if collision := (*rootCollisionError)(nil); errors.As(err, &collision) {
+				if collisions == nil {
+					collisions = make(map[string]string)
+				}
+				collisions[name] = dropped[name]
+			}
 			continue
 		}
 		out[name] = fresh
 	}
 	if out == nil {
-		return units, nil
+		return units, nil, nil
 	}
-	return out, dropped
+	return out, dropped, collisions
 }
 
 // compileStrict treats any rejected contract, and any rewrite into a service
@@ -2212,19 +2472,29 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 	out.contractServices = slices.Sorted(maps.Keys(units))
 	out.services = make(map[string]serviceBinding, len(units))
 	prefixOwners := make(map[string]string)
+	out.owners = prefixOwners
 	for _, name := range out.contractServices {
 		unit := units[name]
 		out.services[name] = unit.binding
-		if unit.binding.Prefix != "" {
-			if other, taken := prefixOwners[unit.binding.Prefix]; taken {
+		// A root service owns the first segments of its routes, as a prefix.
+		claimed := []string{unit.binding.Prefix}
+		if unit.binding.root() {
+			claimed = unit.segments
+			out.root = name
+		}
+		for _, prefix := range claimed {
+			if prefix == "" {
+				continue
+			}
+			if other, taken := prefixOwners[prefix]; taken {
 				// Blame the service being admitted, else the later one.
 				blamed, holder := name, other
 				if prefer == other {
 					blamed, holder = other, name
 				}
-				return out, &assemblyError{blamed, fmt.Errorf("prefix %s is already used by service %s", unit.binding.Prefix, holder)}
+				return out, &assemblyError{blamed, fmt.Errorf("prefix %s is already used by service %s", prefix, holder)}
 			}
-			prefixOwners[unit.binding.Prefix] = name
+			prefixOwners[prefix] = name
 		}
 		// A disabled service keeps its prefix, and contributes nothing else.
 		if !unit.binding.enabled() {
@@ -2465,6 +2735,10 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 	for _, name := range out.contractServices {
 		binding := units[name].binding
 		fmt.Fprintf(hash, "upstream %s %s %s %s %s enabled=%v\n", name, binding.Origin, binding.Prefix, binding.Mount, binding.DebugOrigin, binding.enabled())
+		// A disabled root service closes its segments without routing them.
+		if binding.root() {
+			fmt.Fprintf(hash, "segments %s %v\n", name, units[name].segments)
+		}
 	}
 	for _, route := range out.routes {
 		fmt.Fprintf(hash, "%s %s => %s %s %v\n", route.key.method, route.key.path, route.service, route.path, route.protected)
