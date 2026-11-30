@@ -1814,7 +1814,9 @@ type serviceOutcome struct {
 	// state and reason are set by the reconciler.
 	state  string
 	reason string
-	// warnings describe rewrites denied although their target is served.
+	// warnings describe rewrites denied although their target is served, and
+	// tag display hints dropped as invalid. -check-contract fails on them, so
+	// a bad hint is caught in the service's CI.
 	warnings []string
 	// publish and enabled are the service's effective binding settings.
 	publish bool

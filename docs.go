@@ -36,6 +36,8 @@ func (t documentTags) add(service string, tag publishedTag, description string, 
 func (t documentTags) render(title func(service string) string) ([]map[string]any, []map[string]any) {
 	var tags, groups []map[string]any
 	entries, named := make(map[string]map[string]any), make(map[string]bool)
+	// chosen marks published tags whose entry has a display name a service chose.
+	chosen := make(map[string]bool)
 	for _, service := range slices.Sorted(maps.Keys(t)) {
 		names := slices.Sorted(maps.Keys(t[service]))
 		for _, name := range names {
@@ -48,6 +50,7 @@ func (t documentTags) render(title func(service string) string) ([]map[string]an
 			// say which section of the reference the tag belongs to.
 			if tag.overrides.displayName != "" {
 				entry["x-displayName"] = tag.overrides.displayName
+				chosen[name] = true
 			}
 			if tag.overrides.hasSection {
 				entry["x-zyno-section"] = tag.overrides.section
@@ -63,13 +66,13 @@ func (t documentTags) render(title func(service string) string) ([]map[string]an
 		// A display name a service chose is kept.
 		shown := make(map[string]bool, len(names))
 		for _, name := range names {
-			if t[service][name].overrides.displayName != "" {
+			if chosen[name] {
 				shown[entries[name]["x-displayName"].(string)] = true
 			}
 		}
 		for _, name := range names {
 			entry := entries[name]
-			if t[service][name].overrides.displayName != "" {
+			if chosen[name] {
 				continue
 			}
 			if shown[entry["x-displayName"].(string)] {

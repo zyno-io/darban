@@ -520,3 +520,38 @@ func TestInvalidTagOverridesAreDroppedWithWarnings(t *testing.T) {
 		t.Errorf("display names %v %v", tags["talkVoicemail"], tags["talkInvoices"])
 	}
 }
+
+func TestSharedTagKeepsItsChosenDisplayName(t *testing.T) {
+	contract := func(id, tags, hints string) string {
+		return `openapi: 3.1.0
+tags:
+` + hints + `
+paths:
+  /items:
+    get:
+      operationId: ` + id + `
+      tags: ` + tags + `
+      security: []
+      x-darban-policy: anonymous
+      responses: {'200': {description: OK}}
+`
+	}
+	bindings := docsBindings("a", "b")
+	bindings.OpenAPI.PrefixTags = firstTagOnly
+	// Both publish the unprefixed tag admin, which service a names. Service b
+	// also has a tag that would read the same in its group.
+	_, document := compose(t, bindings,
+		registration{serviceName: "a", rewrites: "[]", openAPI: contract("listA", "[main, admin]", "  - {name: admin, x-displayName: Administration}")},
+		registration{serviceName: "b", rewrites: "[]", openAPI: contract("listB", "[main, admin, administration]", "")},
+	)
+	names := make(map[string]any)
+	for _, tag := range document.Tags {
+		names[tag["name"].(string)] = tag["x-displayName"]
+	}
+	if names["admin"] != "Administration" {
+		t.Errorf("the chosen name was lost: %v", names)
+	}
+	if names["administration"] != "administration" {
+		t.Errorf("the derived name should yield: %v", names)
+	}
+}

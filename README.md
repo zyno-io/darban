@@ -76,7 +76,9 @@ It prints `contract <service> ok: ...` with the counts and exits `0`, or
 prints the reason and exits `1` when the contract would be rejected or the
 gateway would answer one of its aliases with `404`: a rewrite whose target is
 not served, an alias of an `internal` operation or into one, or an alias of
-an operation the service's `operations` leave out. A service with
+an operation the service's `operations` leave out, or when a tag's
+`x-displayName` or `x-zyno-section` is invalid, which the gateway otherwise
+drops with a warning. A service with
 `enabled: false` answers everything with `503`, so its aliases are not
 checked, and the line says so. It does not read `upstreamTLS.caFile`.
 
@@ -962,7 +964,8 @@ bindings entry without a contract:
   the service's prefix, including the rewrites it owns and its extra routes,
   that the active snapshot routes, documents and denies.
 - `warnings` lists the service's rewrites that are denied although their
-  target is served.
+  target is served, and its tag `x-displayName` or `x-zyno-section` values
+  that are invalid and dropped.
 - `segments` lists a root service's first path segments.
 
 The endpoint returns `503` during startup or drain. The chart's Role covers its own namespace. Allow the gateway's
