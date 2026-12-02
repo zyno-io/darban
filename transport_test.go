@@ -537,29 +537,36 @@ func (r *transportRig) lastAuthzHeaders(t *testing.T) http.Header {
 }
 
 func TestAuthorizerGetsTheClientIP(t *testing.T) {
-	r := newTransportRig(t, serviceBinding{Prefix: "/shop"}, func(b *upstreamBindings) {
-		// A caller copy of X-Real-IP listed for the authorizer is still replaced.
-		b.Authorization.RequestHeaders = append(b.Authorization.RequestHeaders, "X-Real-Ip")
-	})
-	spoofed := http.Header{"Authorization": {"Bearer example"}, "X-Real-Ip": {"203.0.113.9"},
-		"X-Forwarded-For": {"198.51.100.1"}, "Cf-Connecting-Ip": {"198.51.100.2"}}
-	if res, _ := r.do("GET", "api.example.net", "/shop/items/1", spoofed); res.Code != http.StatusTeapot {
-		t.Fatalf("protected request returned %d", res.Code)
-	}
-	// The rig's peer is the trusted ingress, so its X-Real-IP is the caller.
-	sent := r.lastAuthzHeaders(t)
-	if sent.Get("X-Real-Ip") != "203.0.113.9" || len(sent.Values("X-Real-Ip")) != 1 ||
-		sent.Get("X-Forwarded-For") != "" || sent.Get("Cf-Connecting-Ip") != "" {
-		t.Fatalf("authorizer headers from the ingress: %v", sent)
-	}
-
-	untrusted := newTransportRig(t, serviceBinding{Prefix: "/shop"}, func(b *upstreamBindings) {
-		b.ClientIP = clientIPConfig{}
-		b.Authorization.RequestHeaders = append(b.Authorization.RequestHeaders, "X-Real-Ip")
-	})
-	untrusted.do("GET", "api.example.net", "/shop/items/1", spoofed)
-	if sent := untrusted.lastAuthzHeaders(t); sent.Get("X-Real-Ip") != "192.0.2.10" || len(sent.Values("X-Real-Ip")) != 1 {
-		t.Fatalf("authorizer headers from an untrusted peer: %v", sent)
+	// Caller copies of client-address headers listed for the authorizer are
+	// dropped, and X-Real-IP is replaced.
+	listed := []string{"X-Real-Ip", "X-Forwarded-For", "Forwarded", "Cf-Connecting-Ip"}
+	spoofed := http.Header{"Authorization": {"Bearer example"}, "X-Real-Ip": {"198.51.100.9"},
+		"X-Forwarded-For": {"198.51.100.1"}, "Forwarded": {"for=198.51.100.3"}, "Cf-Connecting-Ip": {"203.0.113.9"}}
+	for name, test := range map[string]struct {
+		clientIP clientIPConfig
+		want     string
+	}{
+		// The rig's peer, 192.0.2.10, is the trusted ingress, which names the
+		// caller in CF-Connecting-IP.
+		"from the ingress": {clientIPConfig{Header: "CF-Connecting-IP", TrustedProxies: []string{"192.0.2.0/24"}}, "203.0.113.9"},
+		"untrusted peer":   {clientIPConfig{}, "192.0.2.10"},
+	} {
+		r := newTransportRig(t, serviceBinding{Prefix: "/shop"}, func(b *upstreamBindings) {
+			b.ClientIP = test.clientIP
+			b.Authorization.RequestHeaders = append(b.Authorization.RequestHeaders, listed...)
+		})
+		if res, _ := r.do("GET", "api.example.net", "/shop/items/1", spoofed); res.Code != http.StatusTeapot {
+			t.Fatalf("%s: protected request returned %d", name, res.Code)
+		}
+		sent := r.lastAuthzHeaders(t)
+		if got := sent.Values("X-Real-Ip"); len(got) != 1 || got[0] != test.want {
+			t.Errorf("%s: authorizer X-Real-IP %v, want %s", name, got, test.want)
+		}
+		for _, header := range listed[1:] {
+			if sent.Get(header) != "" {
+				t.Errorf("%s: authorizer got the caller's %s", name, header)
+			}
+		}
 	}
 }
 
@@ -577,5 +584,28 @@ func TestUserAgentAlwaysGoesUpstream(t *testing.T) {
 		if !backendAuth && r.lastAuthzHeaders(t).Get("User-Agent") != "ZynoTalk/4.2 (iOS 26.1)" {
 			t.Fatal("the authorizer did not get the user agent")
 		}
+	}
+}
+
+func TestUserAgentIsNeverAForgeableIdentity(t *testing.T) {
+	for _, backendAuth := range []bool{false, true} {
+		r := newTransportRig(t, serviceBinding{Prefix: "/shop", BackendAuth: backendAuth}, func(b *upstreamBindings) {
+			// The rig's authorizer returns no User-Agent.
+			b.Authorization.RequestHeaders = append(b.Authorization.RequestHeaders, "User-Agent")
+			b.Authorization.ResponseHeaders = append(b.Authorization.ResponseHeaders, "User-Agent")
+		})
+		_, upstream := r.do("GET", "api.example.net", "/shop/items/1",
+			http.Header{"Authorization": {"Bearer example"}, "User-Agent": {"forged-identity"}})
+		if upstream == nil || upstream.Header.Get("User-Agent") == "forged-identity" {
+			t.Fatalf("backendAuth=%v: %v", backendAuth, upstream)
+		}
+	}
+}
+
+func TestAuthorizerNeverGetsTheGatewayUserAgent(t *testing.T) {
+	r := newTransportRig(t, serviceBinding{Prefix: "/shop"})
+	r.do("GET", "api.example.net", "/shop/items/1", http.Header{"Authorization": {"Bearer example"}, "User-Agent": {"App/1"}})
+	if got := r.lastAuthzHeaders(t).Get("User-Agent"); got != "" {
+		t.Fatalf("unlisted User-Agent reached the authorizer as %q", got)
 	}
 }

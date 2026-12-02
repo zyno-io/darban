@@ -490,15 +490,18 @@ func stripForwardedIdentity(headers http.Header, settings authorizationConfig) {
 			headers.Del(header)
 		}
 	}
-	for _, names := range [][]string{forwardedMetadata, settings.ResponseHeaders, settings.RequestHeaders} {
+	for _, names := range [][]string{forwardedMetadata, settings.ResponseHeaders} {
 		for _, name := range names {
-			// Auth may use the content type to validate a signed request, and
-			// the user agent to identify a device. The backend must still
-			// receive the content type of the original body and the caller's
-			// user agent.
-			if name != "Content-Type" && name != "User-Agent" {
-				headers.Del(name)
-			}
+			headers.Del(name)
+		}
+	}
+	for _, name := range settings.RequestHeaders {
+		// Auth may use the content type to validate a signed request, and
+		// the user agent to identify a device. The backend must still
+		// receive the content type of the original body and the caller's
+		// user agent, unless the header is an identity.
+		if name != "Content-Type" && name != "User-Agent" || settings.identityHeader(name) {
+			headers.Del(name)
 		}
 	}
 }

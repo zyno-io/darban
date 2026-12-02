@@ -101,6 +101,9 @@ func (g *gateway) authorize(ctx context.Context, authorization string, original 
 	if err != nil {
 		return identity{}, http.StatusServiceUnavailable, ""
 	}
+	// Without a listed User-Agent, the authorizer must see none rather than
+	// the gateway's own, which it could record as the device's.
+	req.Header["User-Agent"] = []string{""}
 	for _, name := range settings.RequestHeaders {
 		if value := original.Header.Get(name); value != "" {
 			req.Header.Set(name, value)

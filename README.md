@@ -291,8 +291,9 @@ services also the `authorization.requestHeaders` that name no identity. A
 caller's copy of an identity header, one of `authorization.responseHeaders`
 or with a stripped prefix, is removed even there, unless the service lists it
 in `forwardRequestHeaders`, for example tenant selectors an authenticating
-backend reads. `Content-Type` and `User-Agent` always reach the upstream as
-the caller sent them, even when the authorizer reads them too.
+backend reads. `Content-Type` and `User-Agent` reach the upstream as the
+caller sent them even when the authorizer reads them too, unless they are an
+identity header or match `stripHeaderPrefixes`.
 
 Gateway CORS applies to the requests the gateway authorizes. Anonymous
 operations and `backendAuth` services leave CORS to the backend, so a
@@ -558,8 +559,10 @@ Darban talks to it:
 - `requestHeaders` are copied from the request to the authorizer, with the
   caller's `Authorization` and the original request as `X-Original-Method`,
   `X-Original-URI` and `X-Original-URL`, and the caller's address in
-  `X-Real-IP` (see [Client IP](#client-ip)), which replaces any copy listed
-  here. A request without exactly one
+  `X-Real-IP` (see [Client IP](#client-ip)). A listed `X-Real-IP`,
+  `X-Forwarded-*`, `Forwarded` or other client-address header is not
+  copied, and an unlisted `User-Agent` is sent empty, so the authorizer never
+  sees a caller's copy or the gateway's own. A request without exactly one
   non-empty `Authorization` header returns `401` without a call. They
   cannot name a hop-by-hop header: `Connection`, `Keep-Alive`,
   `Proxy-Connection`, `Te`, `Trailer`, `Transfer-Encoding` or `Upgrade`.
