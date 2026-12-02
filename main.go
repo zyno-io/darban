@@ -139,9 +139,12 @@ func newBaseTransport(tlsConfig *tls.Config) *http.Transport {
 			Timeout:   2 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
-		MaxIdleConns:          192,
-		MaxIdleConnsPerHost:   64,
-		MaxConnsPerHost:       64,
+		MaxIdleConns:        192,
+		MaxIdleConnsPerHost: 64,
+		// No cap on connections per backend: SSE streams, WebSockets and long
+		// downloads each hold one for as long as they stay open, and a cap would
+		// make every other request to that backend wait behind them.
+		MaxConnsPerHost:       0,
 		IdleConnTimeout:       10 * time.Second,
 		ResponseHeaderTimeout: 2 * time.Second,
 		DisableCompression:    true,
