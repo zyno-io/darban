@@ -746,7 +746,7 @@ admin port.
 | `darban_request_duration_seconds` | `service`, `outcome` | Histogram of the time until the response status was written. It stops at the status, not at the end of the body, so a stream's length does not fill the top buckets. |
 | `darban_authz_duration_seconds` | `result` | Histogram of the authorizer call: `allowed`, `denied` (`401` or `403`), `throttled` (`429`), `error` (`503`) or `client_closed` (the caller left during the call). A request refused without a call is not observed. |
 | `darban_alias_requests_total` | `service`, `method`, `path` | Requests each [alias](#aliases) routed. |
-| `darban_access_log_dropped_total` | | [Access log](#access-log) lines dropped because the queue was full. |
+| `darban_access_log_dropped_total` | | [Access log](#access-log) lines dropped because the queue was full or a write to the log failed. |
 
 The duration buckets are 5, 10, 25, 50, 100, 250, 500 ms and 1, 2.5, 5, 10, 30 s.
 

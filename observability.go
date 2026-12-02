@@ -109,11 +109,12 @@ func newObserver(logs io.Writer) *observer {
 		}, []string{"service", "method", "path"}),
 		dropped: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "darban_access_log_dropped_total",
-			Help: "Access log lines dropped because the log writer fell behind and its queue was full.",
+			Help: "Access log lines dropped because the log writer fell behind and its queue was full, or a write to the log failed.",
 		}),
 	}
 	o.registry.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		o.requests, o.inFlight, o.duration, o.authz, o.aliases, o.dropped)
+	o.access.lost = func(n int) { o.dropped.Add(float64(n)) }
 	o.unserved = o.inFlight.WithLabelValues(noService)
 	return o
 }
@@ -134,7 +135,10 @@ func (o *observer) metricsMux() *http.ServeMux {
 
 // setOutput points the access log at another writer. It must run before the
 // first request is served.
-func (o *observer) setOutput(out io.Writer) { o.access = newAccessLog(out, accessLogQueueSize) }
+func (o *observer) setOutput(out io.Writer) {
+	o.access = newAccessLog(out, accessLogQueueSize)
+	o.access.lost = func(n int) { o.dropped.Add(float64(n)) }
+}
 
 // close drains the access log queue and flushes it, giving up after timeout
 // so a stuck stdout cannot hold up the exit.
@@ -321,11 +325,16 @@ func (g *gateway) handle(active *snapshot, w http.ResponseWriter, r *http.Reques
 
 // abandon records a request whose caller left: status 499, and nothing is
 // written, since there is no one to read it.
-func abandon(r *http.Request) {
+func abandon(w http.ResponseWriter, r *http.Request, status int) {
 	if o := observationOf(r); o != nil {
 		o.outcome = outcomeClientClosed
 		o.wrote(statusClientClosed)
 	}
+	// Go also cancels the context of a client that only half-closed and is
+	// still reading, so it still gets the real status rather than the empty
+	// 200 a handler that writes nothing sends. The first recorded status,
+	// 499, stays in the metrics and log.
+	writeStatus(w, status)
 }
 
 // statusClientClosed is nginx's code for a caller that closed the

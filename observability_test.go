@@ -702,7 +702,7 @@ func TestMetricsEndpointsServePrometheusAndJSON(t *testing.T) {
 	var requests atomic.Uint64
 	requests.Store(5)
 	res = httptest.NewRecorder()
-	r.h.g.metricsJSON(&r.h.active, &requests).ServeHTTP(res, httptest.NewRequest("GET", "/metrics.json", nil))
+	r.h.g.metricsJSON(&r.h.active, &requests).ServeHTTP(res, httptest.NewRequest("GET", "/metrics", nil))
 	var document struct {
 		Requests  uint64
 		CPUMicros *int64
@@ -710,7 +710,7 @@ func TestMetricsEndpointsServePrometheusAndJSON(t *testing.T) {
 	}
 	if err := json.Unmarshal(res.Body.Bytes(), &document); err != nil || document.Requests != 5 || document.CPUMicros == nil ||
 		len(document.Aliases) == 0 || res.Header().Get("Content-Type") != "application/json" {
-		t.Errorf("/metrics.json %q, %v", res.Body.String(), err)
+		t.Errorf("admin /metrics %q, %v", res.Body.String(), err)
 	}
 }
 
@@ -1010,4 +1010,128 @@ func TestHeadRequestsLogZeroBytes(t *testing.T) {
 	if status, line := r.do("HEAD", "api.example.net", "/shop/items/7", body); status != http.StatusTeapot || line["bytes"] != float64(0) || line["method"] != "HEAD" {
 		t.Errorf("HEAD: %d %v", status, line)
 	}
+}
+
+// A client that half-closes after its request is still reading, but Go
+// cancels its context all the same. It must get the real failure status, not
+// the empty 200 a handler that writes nothing sends; the metrics and log keep
+// client_closed.
+func TestHalfClosedClientStillGetsTheRealStatus(t *testing.T) {
+	for _, test := range []struct {
+		name, request string
+		holding       func(*obsRig) chan struct{}
+		status        int
+	}{
+		{"slow upstream", "GET /shop/items/7 HTTP/1.1\r\nHost: api.example.net\r\nX-Test-Slow: 1\r\n\r\n",
+			func(r *obsRig) chan struct{} { return r.reached }, http.StatusBadGateway},
+		{"slow authorizer", "GET /shop/tabs/1/receipt HTTP/1.1\r\nHost: api.example.net\r\nAuthorization: Bearer slow\r\n\r\n",
+			func(r *obsRig) chan struct{} { return r.authzReached }, http.StatusServiceUnavailable},
+	} {
+		r := newObsRig(t)
+		server := r.serve()
+		conn, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := io.WriteString(conn, test.request); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-test.holding(r):
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: the request never reached the slow side", test.name)
+		}
+		conn.(*net.TCPConn).CloseWrite()
+		res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("%s: %v", test.name, err)
+		}
+		res.Body.Close()
+		conn.Close()
+		if res.StatusCode != test.status {
+			t.Errorf("%s: the client got %d, want %d", test.name, res.StatusCode, test.status)
+		}
+		r.waitFor(test.name, func() bool {
+			return r.sample("darban_requests_total", map[string]string{"outcome": "client_closed", "code": "499"}) == 1
+		})
+	}
+}
+
+// failingWriter fails its first write and then works.
+type failingWriter struct {
+	mu     sync.Mutex
+	failed bool
+	buf    bytes.Buffer
+}
+
+func (w *failingWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.failed {
+		w.failed = true
+		return 0, io.ErrShortWrite
+	}
+	return w.buf.Write(p)
+}
+
+func TestAFailedLogWriteIsCountedAndLoggingRecovers(t *testing.T) {
+	o := newObserver(io.Discard)
+	out := &failingWriter{}
+	o.setOutput(out)
+	o.enqueue(accessEntry{method: "GET", outcome: "upstream", status: 200})
+	o.flush()
+	o.enqueue(accessEntry{method: "GET", outcome: "upstream", status: 201})
+	o.flush()
+	if got := testutilCounter(t, o, "darban_access_log_dropped_total"); got != 1 {
+		t.Errorf("%v lines counted as dropped, want 1", got)
+	}
+	out.mu.Lock()
+	defer out.mu.Unlock()
+	if !strings.Contains(out.buf.String(), `"status":201`) {
+		t.Errorf("logging did not recover after a failed write: %q", out.buf.String())
+	}
+}
+
+// Lines sent while the log closes are either written or counted, never lost.
+func TestClosingTheLogLosesNoLineUncounted(t *testing.T) {
+	for range 50 {
+		o := newObserver(io.Discard)
+		out := new(lockedBuffer)
+		o.setOutput(out)
+		o.enqueue(accessEntry{method: "GET"})
+		var wg sync.WaitGroup
+		for range 16 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 20 {
+					o.enqueue(accessEntry{method: "GET"})
+				}
+			}()
+		}
+		o.access.close(2 * time.Second)
+		wg.Wait()
+		out.mu.Lock()
+		written := strings.Count(out.buf.String(), "\n")
+		out.mu.Unlock()
+		if dropped := testutilCounter(t, o, "darban_access_log_dropped_total"); written+int(dropped) != 1+16*20 {
+			t.Fatalf("%d written + %v dropped, want %d", written, dropped, 1+16*20)
+		}
+	}
+}
+
+func testutilCounter(t *testing.T, o *observer, name string) float64 {
+	t.Helper()
+	families, err := o.registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range families {
+		if family.GetName() == name {
+			return family.GetMetric()[0].GetCounter().GetValue()
+		}
+	}
+	t.Fatalf("no metric %s", name)
+	return 0
 }

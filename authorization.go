@@ -184,7 +184,7 @@ func (g *gateway) authorizeRequest(w http.ResponseWriter, r *http.Request) (iden
 	abandoned := r.Context().Err() != nil && status != 0 && outcomeOfAuthStatus(status) == outcomeAuthError
 	g.obs.authzResult(status, abandoned, time.Since(started))
 	if abandoned {
-		abandon(r)
+		abandon(w, r, status)
 		return identity{}, false
 	}
 	if status != 0 {

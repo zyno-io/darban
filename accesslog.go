@@ -47,6 +47,12 @@ type accessLog struct {
 	stop    chan struct{}
 	stopped chan struct{}
 	closing atomic.Bool
+	// sending is read-held by every enqueue across its closing check and
+	// send, so close, which write-holds it, knows no line can still arrive
+	// once it lets go.
+	sending sync.RWMutex
+	// lost counts lines a failed write discarded.
+	lost func(n int)
 }
 
 func newAccessLog(out io.Writer, size int) *accessLog {
@@ -57,6 +63,8 @@ func newAccessLog(out io.Writer, size int) *accessLog {
 // full or the log is closed.
 func (o *observer) enqueue(entry accessEntry) {
 	a := o.access
+	a.sending.RLock()
+	defer a.sending.RUnlock()
 	if a.closing.Load() {
 		o.dropped.Inc()
 		return
@@ -89,7 +97,9 @@ func (o *observer) flush() {
 // after timeout. The queue channel itself stays open, so a request still
 // running past the server's drain deadline cannot panic by sending on it.
 func (a *accessLog) close(timeout time.Duration) {
+	a.sending.Lock()
 	a.closing.Store(true)
+	a.sending.Unlock()
 	started := true
 	a.start.Do(func() { started = false })
 	if !started {
@@ -107,8 +117,18 @@ func (a *accessLog) run() {
 	buffer := bufio.NewWriterSize(a.out, 64<<10)
 	logger := slog.New(slog.NewJSONHandler(buffer, nil))
 	lastFlush := time.Now()
+	// buffered counts the lines written since the last good flush. A
+	// bufio.Writer keeps its first error and discards everything after it,
+	// so a failed flush counts those lines as lost and starts over.
+	buffered := 0
 	flush := func() {
-		buffer.Flush()
+		if err := buffer.Flush(); err != nil {
+			if a.lost != nil {
+				a.lost(buffered)
+			}
+			buffer.Reset(a.out)
+		}
+		buffered = 0
 		lastFlush = time.Now()
 	}
 	handle := func(entry accessEntry) {
@@ -118,6 +138,7 @@ func (a *accessLog) run() {
 			return
 		}
 		entry.write(logger)
+		buffered++
 		if len(a.queue) == 0 || time.Since(lastFlush) >= accessLogFlushEvery {
 			flush()
 		}
