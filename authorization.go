@@ -154,7 +154,7 @@ func setOriginalRequestHeaders(headers http.Header, r *http.Request) {
 func (g *gateway) authorizeRequest(w http.ResponseWriter, r *http.Request) (identity, bool) {
 	values := r.Header.Values("Authorization")
 	if len(values) != 1 || strings.TrimSpace(values[0]) == "" {
-		writeStatus(w, http.StatusUnauthorized)
+		reject(w, r, http.StatusUnauthorized, outcomeAuthMissing)
 		return identity{}, false
 	}
 	authorization := values[0]
@@ -164,13 +164,24 @@ func (g *gateway) authorizeRequest(w http.ResponseWriter, r *http.Request) (iden
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
+	started := time.Now()
 	caller, status, retry := g.authorize(ctx, authorization, r)
+	g.obs.authzResult(status, time.Since(started))
+	state := observationOf(r)
 	if status != 0 {
 		if retry != "" {
 			w.Header().Set("Retry-After", retry)
 		}
-		writeStatus(w, status)
+		outcome := outcomeAuthError
+		switch status {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			outcome = outcomeAuthDenied
+		case http.StatusTooManyRequests:
+			outcome = outcomeAuthThrottled
+		}
+		reject(w, r, status, outcome)
 		return identity{}, false
 	}
+	state.setIdentity(caller.headers)
 	return caller, true
 }

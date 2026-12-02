@@ -217,6 +217,8 @@ type gateway struct {
 	endpoints        endpointCatalog
 	// aliasHits counts the requests each alias routed, across snapshots.
 	aliasHits *aliasCounters
+	// obs records the metrics and the access log of every gateway.
+	obs *observer
 }
 
 func newGateway(bindings upstreamBindings) *gateway {
@@ -230,6 +232,7 @@ func newGateway(bindings upstreamBindings) *gateway {
 		contractStatus: new(contractStatusStore),
 		bindingsStatus: new(bindingsStatusStore),
 		aliasHits:      new(aliasCounters),
+		obs:            newObserver(os.Stdout),
 		upstreamTLS:    verifier,
 		bindings:       bindings,
 		transports:     &transports{base: newTransport(tlsConfig)},
@@ -324,18 +327,20 @@ func (g *gateway) build(compiled candidate) *snapshot {
 // accepted contract gets 503.
 func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request) {
 	path, _, _ := strings.Cut(r.RequestURI, "?")
+	state := observationOf(r)
 	if active == nil {
-		writeStatus(w, http.StatusServiceUnavailable)
+		reject(w, r, http.StatusServiceUnavailable, outcomeUnavailable)
 		return
 	}
 	hostPrefix := ""
 	if r.Host != g.bindings.Hostname {
 		if hostPrefix = active.alternateHosts[r.Host]; hostPrefix == "" {
-			writeStatus(w, http.StatusNotFound)
+			reject(w, r, http.StatusNotFound, outcomeNoRoute)
 			return
 		}
 	}
 	if hostPrefix == "" && path != "" && (path == g.bindings.OpenAPI.YAMLPath || path == g.bindings.OpenAPI.JSONPath) {
+		state.setOutcome(outcomeSpec)
 		g.serveSpec(active, w, r, path == g.bindings.OpenAPI.JSONPath)
 		return
 	}
@@ -359,15 +364,15 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 		// matched decoded, as it was below a prefix.
 		matchPrefix = ""
 		if prefix = routePrefix(r.URL.Path); !pathSegment.MatchString(strings.TrimPrefix(prefix, "/")) {
-			writeStatus(w, http.StatusNotFound)
+			reject(w, r, http.StatusNotFound, outcomeNoRoute)
 			return
 		}
 		if active.root == "" {
-			writeStatus(w, http.StatusServiceUnavailable)
+			reject(w, r, http.StatusServiceUnavailable, outcomeUnavailable)
 			return
 		}
 		if active.owners[prefix] != active.root {
-			writeStatus(w, http.StatusNotFound)
+			reject(w, r, http.StatusNotFound, outcomeNoRoute)
 			return
 		}
 	case hostPrefix != "":
@@ -375,17 +380,20 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 	case routePrefix(r.URL.Path) != prefix:
 		// The matcher decodes the path, so an encoded prefix such as
 		// /sh%6Fp/x would otherwise reach a service under /shop.
-		writeStatus(w, http.StatusNotFound)
+		reject(w, r, http.StatusNotFound, outcomeNoRoute)
 		return
 	}
+	// A prefix no service owns names none.
+	state.setService(active.owners[prefix])
 	// Backends resolve dot segments, empty segments and encoded separators
 	// their own way, so only a path with one meaning is matched.
 	if !canonicalPath(path, r.URL.Path) {
-		writeStatus(w, http.StatusNotFound)
+		reject(w, r, http.StatusNotFound, outcomeNoRoute)
 		return
 	}
 	if active.unserved[prefix] {
-		writeStatus(w, http.StatusServiceUnavailable)
+		state.setService(g.serviceForPrefix(prefix))
+		reject(w, r, http.StatusServiceUnavailable, outcomeUnavailable)
 		return
 	}
 	owner := active.services[active.owners[prefix]]
@@ -424,16 +432,17 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 	// Internal operations, and operations the service's selection leaves out,
 	// are refused like any path no operation declares.
 	if match.denied || match.invalid || match.route == nil {
-		writeStatus(w, http.StatusNotFound)
+		reject(w, r, http.StatusNotFound, outcomeNoRoute)
 		return
 	}
 	registered := *match.route
+	state.setRoute(registered.key.path)
 	if registered.alias != nil {
 		// A parameter can hold a value the target's routes treat differently,
 		// such as a literal sibling or an internal path, so the alias serves
 		// only what its successor path reaches as itself.
 		if !active.aliasReaches(registered.alias, match.params) {
-			writeStatus(w, http.StatusNotFound)
+			reject(w, r, http.StatusNotFound, outcomeNoRoute)
 			return
 		}
 		g.announceAlias(w, registered.alias, match.params, hostPrefix != "")
@@ -461,6 +470,37 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 	// the backend, with the caller's Authorization.
 	backendAuthorization := !registered.protected || proxy.binding.BackendAuth || backendPreflight
 	g.serveService(w, r, proxy, target, backendAuthorization, preflight, method, upstreamMethod, rootSegment)
+}
+
+// serviceForPrefix returns the bound service with a prefix, for a prefix that
+// serves no contract, which the snapshot does not map to its service.
+func (g *gateway) serviceForPrefix(prefix string) string {
+	for name, binding := range g.bindings.Services {
+		if binding.Prefix == prefix || binding.Prefix == "" && "/"+name == prefix {
+			return name
+		}
+	}
+	return ""
+}
+
+// metricsJSON serves the JSON metrics document: the request count, the CPU
+// time and the alias hits. It predates the Prometheus endpoint.
+func (g *gateway) metricsJSON(active *atomic.Pointer[snapshot], requests *atomic.Uint64) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		var usage syscall.Rusage
+		if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		cpu := int64(usage.Utime.Sec+usage.Stime.Sec)*1_000_000 + int64(usage.Utime.Usec) + int64(usage.Stime.Usec)
+		body, err := json.Marshal(metrics{Requests: requests.Load(), CPUMicros: cpu, Aliases: g.aliasHits.list(active.Load())})
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(append(body, '\n'))
+	}
 }
 
 func main() {
@@ -607,21 +647,8 @@ func main() {
 		time.Sleep(3 * time.Second)
 		w.WriteHeader(http.StatusOK)
 	})
-	probes.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
-		var usage syscall.Rusage
-		if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		cpu := int64(usage.Utime.Sec+usage.Stime.Sec)*1_000_000 + int64(usage.Utime.Usec) + int64(usage.Stime.Usec)
-		body, err := json.Marshal(metrics{Requests: requests.Load(), CPUMicros: cpu, Aliases: gateway.aliasHits.list(active.Load())})
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Write(append(body, '\n'))
-	})
+	probes.Handle("GET /metrics", gateway.obs.handler())
+	probes.HandleFunc("GET /metrics.json", gateway.metricsJSON(&active, &requests))
 
 	apiServer := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -629,10 +656,10 @@ func main() {
 			// Each snapshot carries the gateway for its bindings.
 			snapshot := active.Load()
 			if snapshot == nil {
-				gateway.serve(nil, w, r)
+				gateway.handle(nil, w, r)
 				return
 			}
-			snapshot.gateway.serve(snapshot, w, r)
+			snapshot.gateway.handle(snapshot, w, r)
 		}),
 		TLSConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,

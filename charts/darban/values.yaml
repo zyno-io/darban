@@ -22,6 +22,18 @@ upstreamTLS:
   caConfigMapName: ''
   key: ca.crt
 
+# Prometheus metrics: GET /metrics on the admin port (8081). scrape adds the
+# prometheus.io/* pod annotations that annotation-based scrapers read.
+# When ingress.enabled restricts the pod's traffic, allowFrom lists who may
+# reach the admin port, which also serves /status and /readyz: each entry is
+# a namespace, and optionally the labels of the pods in it, such as
+#   - namespace: monitoring
+#     podLabels: {app.kubernetes.io/name: prometheus}
+# A ServiceMonitor or scraper outside this list is refused by the policy.
+metrics:
+  scrape: true
+  allowFrom: []
+
 ingress:
   enabled: false
   namespace: ''

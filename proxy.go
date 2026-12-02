@@ -296,8 +296,8 @@ func (g *gateway) reverseProxy(binding serviceBinding, target *url.URL, transpor
 			}
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
-			writeStatus(w, http.StatusBadGateway)
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, _ error) {
+			reject(w, r, http.StatusBadGateway, outcomeUpstreamError)
 		},
 	}
 }
@@ -339,6 +339,7 @@ func (g *gateway) serveService(w http.ResponseWriter, r *http.Request, proxy *se
 		alternateHost: r.Host != g.bindings.Hostname, clientIP: g.bindings.ClientIP.clientIP(r),
 		method: upstreamMethod, path: upstreamPath, rootSegment: rootSegment,
 	}
+	observationOf(r).setOutcome(outcomeUpstream)
 	upstream.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), serviceRequestKey{}, state)))
 }
 
@@ -451,9 +452,10 @@ func (g *gateway) servePreflight(w http.ResponseWriter, r *http.Request, method 
 	w.Header().Add("Vary", "Access-Control-Request-Method")
 	w.Header().Add("Vary", "Access-Control-Request-Headers")
 	if !g.applyBrowserCORS(w, r) {
-		writeStatus(w, http.StatusForbidden)
+		reject(w, r, http.StatusForbidden, outcomeCORSDenied)
 		return
 	}
+	observationOf(r).setOutcome(outcomePreflight)
 	w.Header().Set("Access-Control-Allow-Methods", method)
 	if headers := r.Header.Get("Access-Control-Request-Headers"); headers != "" {
 		w.Header().Set("Access-Control-Allow-Headers", headers)

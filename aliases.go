@@ -75,6 +75,7 @@ func (c *aliasCounters) list(active *snapshot) []aliasMetric {
 // hostname, which serves that path.
 func (g *gateway) announceAlias(w http.ResponseWriter, alias *routeAlias, params map[string]string, alternateHost bool) {
 	g.aliasHits.add(alias)
+	g.obs.aliasRequest(alias)
 	headers := w.Header()
 	if alias.deprecated {
 		headers.Set("Deprecation", "true")
