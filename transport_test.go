@@ -20,6 +20,8 @@ type transportRig struct {
 	mu         sync.Mutex
 	received   []*http.Request
 	authorized int
+	// authzHeaders are the headers of each request the authorizer got.
+	authzHeaders []http.Header
 }
 
 const shopContract = `openapi: 3.1.0
@@ -71,6 +73,7 @@ func newTransportRig(t *testing.T, shop serviceBinding, options ...func(*upstrea
 	authz := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
 		r.mu.Lock()
 		r.authorized++
+		r.authzHeaders = append(r.authzHeaders, q.Header.Clone())
 		r.mu.Unlock()
 		w.Header().Set("X-Id", "verified")
 		w.Header().Set("X-Real-Ip", "198.51.100.66")
@@ -519,6 +522,60 @@ func TestAuthorizerRequestHeadersCannotBeHopByHop(t *testing.T) {
 		"Proxy-Authorization", "Proxy-Authenticate"} {
 		if err := writeBindings(t, fmt.Sprintf(base, header)); err == nil {
 			t.Errorf("%s accepted", header)
+		}
+	}
+}
+
+func (r *transportRig) lastAuthzHeaders(t *testing.T) http.Header {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.authzHeaders) == 0 {
+		t.Fatal("the authorizer was not called")
+	}
+	return r.authzHeaders[len(r.authzHeaders)-1]
+}
+
+func TestAuthorizerGetsTheClientIP(t *testing.T) {
+	r := newTransportRig(t, serviceBinding{Prefix: "/shop"}, func(b *upstreamBindings) {
+		// A caller copy of X-Real-IP listed for the authorizer is still replaced.
+		b.Authorization.RequestHeaders = append(b.Authorization.RequestHeaders, "X-Real-Ip")
+	})
+	spoofed := http.Header{"Authorization": {"Bearer example"}, "X-Real-Ip": {"203.0.113.9"},
+		"X-Forwarded-For": {"198.51.100.1"}, "Cf-Connecting-Ip": {"198.51.100.2"}}
+	if res, _ := r.do("GET", "api.example.net", "/shop/items/1", spoofed); res.Code != http.StatusTeapot {
+		t.Fatalf("protected request returned %d", res.Code)
+	}
+	// The rig's peer is the trusted ingress, so its X-Real-IP is the caller.
+	sent := r.lastAuthzHeaders(t)
+	if sent.Get("X-Real-Ip") != "203.0.113.9" || len(sent.Values("X-Real-Ip")) != 1 ||
+		sent.Get("X-Forwarded-For") != "" || sent.Get("Cf-Connecting-Ip") != "" {
+		t.Fatalf("authorizer headers from the ingress: %v", sent)
+	}
+
+	untrusted := newTransportRig(t, serviceBinding{Prefix: "/shop"}, func(b *upstreamBindings) {
+		b.ClientIP = clientIPConfig{}
+		b.Authorization.RequestHeaders = append(b.Authorization.RequestHeaders, "X-Real-Ip")
+	})
+	untrusted.do("GET", "api.example.net", "/shop/items/1", spoofed)
+	if sent := untrusted.lastAuthzHeaders(t); sent.Get("X-Real-Ip") != "192.0.2.10" || len(sent.Values("X-Real-Ip")) != 1 {
+		t.Fatalf("authorizer headers from an untrusted peer: %v", sent)
+	}
+}
+
+func TestUserAgentAlwaysGoesUpstream(t *testing.T) {
+	for _, backendAuth := range []bool{false, true} {
+		r := newTransportRig(t, serviceBinding{Prefix: "/shop", BackendAuth: backendAuth}, func(b *upstreamBindings) {
+			// The authorizer reads it too; that must not keep it from the backend.
+			b.Authorization.RequestHeaders = append(b.Authorization.RequestHeaders, "User-Agent")
+		})
+		res, upstream := r.do("GET", "api.example.net", "/shop/items/1",
+			http.Header{"Authorization": {"Bearer example"}, "User-Agent": {"ZynoTalk/4.2 (iOS 26.1)"}})
+		if res.Code != http.StatusTeapot || upstream == nil || upstream.Header.Get("User-Agent") != "ZynoTalk/4.2 (iOS 26.1)" {
+			t.Fatalf("backendAuth=%v: %d %v", backendAuth, res.Code, upstream)
+		}
+		if !backendAuth && r.lastAuthzHeaders(t).Get("User-Agent") != "ZynoTalk/4.2 (iOS 26.1)" {
+			t.Fatal("the authorizer did not get the user agent")
 		}
 	}
 }

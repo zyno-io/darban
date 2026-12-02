@@ -106,6 +106,12 @@ func (g *gateway) authorize(ctx context.Context, authorization string, original 
 			req.Header.Set(name, value)
 		}
 	}
+	// The authorizer gets the caller's address the way an upstream does, in
+	// X-Real-IP, and no caller copy of a client-address header.
+	stripClientAddress(req.Header, g.bindings.ClientIP.header())
+	if address := g.bindings.ClientIP.clientIP(original); address != "" {
+		req.Header.Set("X-Real-Ip", address)
+	}
 	req.Header.Set("Authorization", authorization)
 	setOriginalRequestHeaders(req.Header, original)
 	res, err := g.authClient.Do(req)

@@ -291,7 +291,8 @@ services also the `authorization.requestHeaders` that name no identity. A
 caller's copy of an identity header, one of `authorization.responseHeaders`
 or with a stripped prefix, is removed even there, unless the service lists it
 in `forwardRequestHeaders`, for example tenant selectors an authenticating
-backend reads.
+backend reads. `Content-Type` and `User-Agent` always reach the upstream as
+the caller sent them, even when the authorizer reads them too.
 
 Gateway CORS applies to the requests the gateway authorizes. Anonymous
 operations and `backendAuth` services leave CORS to the backend, so a
@@ -315,8 +316,9 @@ canonical hostname.
 
 ### Client IP
 
-Every upstream request carries the caller's address in `X-Real-IP`. Darban
-removes every caller copy first, so a caller cannot choose the value:
+Every upstream request, and every call to the authorizer, carries the
+caller's address in `X-Real-IP`. Darban removes every caller copy first, so a
+caller cannot choose the value:
 
 ```json
 "clientIP": {"header": "X-Real-IP", "trustedProxies": ["10.200.0.0/16"]}
@@ -555,7 +557,9 @@ Darban talks to it:
 - `path` is the authorizer path, requested with `GET`.
 - `requestHeaders` are copied from the request to the authorizer, with the
   caller's `Authorization` and the original request as `X-Original-Method`,
-  `X-Original-URI` and `X-Original-URL`. A request without exactly one
+  `X-Original-URI` and `X-Original-URL`, and the caller's address in
+  `X-Real-IP` (see [Client IP](#client-ip)), which replaces any copy listed
+  here. A request without exactly one
   non-empty `Authorization` header returns `401` without a call. They
   cannot name a hop-by-hop header: `Connection`, `Keep-Alive`,
   `Proxy-Connection`, `Te`, `Trailer`, `Transfer-Encoding` or `Upgrade`.

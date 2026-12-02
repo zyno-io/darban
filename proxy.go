@@ -492,9 +492,11 @@ func stripForwardedIdentity(headers http.Header, settings authorizationConfig) {
 	}
 	for _, names := range [][]string{forwardedMetadata, settings.ResponseHeaders, settings.RequestHeaders} {
 		for _, name := range names {
-			// Auth may use the content type to validate a signed request. The
-			// backend must still receive the content type of the original body.
-			if name != "Content-Type" {
+			// Auth may use the content type to validate a signed request, and
+			// the user agent to identify a device. The backend must still
+			// receive the content type of the original body and the caller's
+			// user agent.
+			if name != "Content-Type" && name != "User-Agent" {
 				headers.Del(name)
 			}
 		}
