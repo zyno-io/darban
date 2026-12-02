@@ -41,6 +41,11 @@ spec:
         {{- if .Values.rolloutOnBindingsChange }}
         checksum/bindings: {{ .Values.bindings | toJson | sha256sum }}
         {{- end }}
+        {{- if .Values.metrics.scrape }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: /metrics
+        {{- end }}
     spec:
       serviceAccountName: {{ .Release.Name }}
       terminationGracePeriodSeconds: 18
@@ -57,6 +62,8 @@ spec:
               containerPort: 8443
             - name: admin
               containerPort: 8081
+            - name: metrics
+              containerPort: 9090
           readinessProbe:
             httpGet:
               path: /readyz

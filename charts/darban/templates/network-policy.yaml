@@ -19,4 +19,22 @@ spec:
       ports:
         - protocol: TCP
           port: 8443
+    {{- with .Values.metrics.allowFrom }}
+    # Metrics scrapers reach the metrics port only, from the listed namespaces.
+    # Never the admin port: its /drain un-readies the pod for good.
+    - from:
+        {{- range . }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "metrics.allowFrom entries need a namespace" .namespace | quote }}
+          {{- with .podLabels }}
+          podSelector:
+            matchLabels:
+              {{- toYaml . | nindent 14 }}
+          {{- end }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 9090
+    {{- end }}
 {{- end }}

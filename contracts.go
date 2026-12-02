@@ -397,6 +397,7 @@ type upstreamBindings struct {
 	OpenAPI                openAPIConfig
 	UpstreamTLS            upstreamTLSConfig
 	ClientIP               clientIPConfig
+	AccessLog              accessLogConfig
 	// requireAuthz rejects a contract with operations the gateway must
 	// authorize when authz is unset. It is set when the gateway serves
 	// traffic, and not for -print-spec or -report, which need no authorizer.
@@ -821,6 +822,9 @@ func parseBindings(raw []byte, path string, local, readCA bool) (upstreamBinding
 		return bindings, err
 	}
 	if err := bindings.ClientIP.validate(); err != nil {
+		return bindings, err
+	}
+	if err := bindings.AccessLog.validate(bindings.Authorization); err != nil {
 		return bindings, err
 	}
 	for _, header := range bindings.Authorization.ResponseHeaders {

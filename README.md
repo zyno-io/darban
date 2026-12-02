@@ -706,10 +706,137 @@ warning (see [Contract isolation](#contract-isolation)).
 repository before a contract uses `visibility`, `deprecated` or `sunset`, or
 the API server drops them.
 
-`GET /metrics` on the admin port lists each alias of the active snapshot under
-`aliases`, with its owner `service`, `method`, public `path` template and
+`GET /metrics` on the admin port lists each alias of the active snapshot
+under `aliases`, with its owner `service`, `method`, public `path` template and
 `hits`: the requests it matched since the pod started, preflights and
-requests the authorizer refuses included.
+requests the authorizer refuses included. `darban_alias_requests_total` counts
+the same requests in Prometheus form (see [Observability](#observability)).
+
+## Observability
+
+Darban records every request it finishes in Prometheus metrics and, unless
+the bindings turn it off, one access log line.
+
+### Ports
+
+| Port | Flag | Serves |
+| --- | --- | --- |
+| 8443 | | The gateway's TLS traffic. |
+| 8081 | | The private admin port: `/status`, `/livez`, `/readyz`, `/drain` and `GET /metrics` as the JSON document (see [Aliases](#aliases)). |
+| 9090 | `-metrics-addr` (default `:9090`) | `GET /metrics` in the Prometheus text format, and nothing else. |
+
+The metrics port is separate so a scraper can be admitted without the admin
+port, whose `GET /drain` takes the pod out of service for good.
+
+### Metrics
+
+`GET /metrics` on the metrics port (9090) serves the Prometheus text format,
+with the Go runtime and process collectors. Every other path there is `404`.
+The chart's `metrics.scrape` (default `true`) adds the `prometheus.io/scrape`,
+`prometheus.io/port` (9090) and `prometheus.io/path` pod annotations. A
+NetworkPolicy from `ingress.enabled` admits only the traffic port, so list
+the scraper's namespace in `metrics.allowFrom` (an entry is a `namespace` and
+optional `podLabels`) to let it reach port 9090. That rule never opens the
+admin port.
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `darban_requests_total` | `service`, `outcome`, `code` | Requests finished. |
+| `darban_requests_in_flight` | `service` | Requests being served now. An open SSE or WebSocket stream counts until it closes. |
+| `darban_request_duration_seconds` | `service`, `outcome` | Histogram of the time until the response status was written. It stops at the status, not at the end of the body, so a stream's length does not fill the top buckets. |
+| `darban_authz_duration_seconds` | `result` | Histogram of the authorizer call: `allowed`, `denied` (`401` or `403`), `throttled` (`429`), `error` (`503`) or `client_closed` (the caller left during the call). A request refused without a call is not observed. |
+| `darban_alias_requests_total` | `service`, `method`, `path` | Requests each [alias](#aliases) routed. |
+| `darban_access_log_dropped_total` | | [Access log](#access-log) lines dropped because the queue was full or a write to the log failed. |
+
+The duration buckets are 5, 10, 25, 50, 100, 250, 500 ms and 1, 2.5, 5, 10, 30 s.
+
+Label values stay bounded. `service` is the bindings service that owns the
+request's prefix (or alternate host), and `none` when none was identified,
+such as for an unknown host or the OpenAPI document. For a rewrite or an
+alias, that is the service whose public path it is, not the one it targets.
+`code` is the numeric status. No path, host or header value is a label.
+
+`outcome` says who decided the response:
+
+| Outcome | Meaning |
+| --- | --- |
+| `upstream` | Proxied; the status is the backend's, whatever it is. |
+| `upstream_error` | The proxy's `502`, or a response cut short by the upstream after it began. |
+| `auth_missing` | `401` without a call to the authorizer. |
+| `auth_denied` | The authorizer said `401` or `403`. |
+| `auth_throttled` | The authorizer said `429`. |
+| `auth_error` | The authorizer was unavailable: `503`. |
+| `no_route` | Any gateway `404`: an unknown host, an unmatched or non-canonical path, a denied or internal operation, an alias that does not reach its target. |
+| `unavailable` | A gateway `503` from no snapshot or a service without a contract. |
+| `preflight` | The gateway answered a CORS preflight itself. |
+| `cors_denied` | The gateway's `403` to a preflight. |
+| `spec` | The OpenAPI document. |
+| `client_closed` | The caller left before the response was done, during the authorizer call, the upstream wait or a stream. Recorded as `code` `499` (or the status already written for a cut-off response); nothing is sent. |
+| `other` | Anything else the gateway answers itself, such as `431` for an oversized `Authorization`, or `400` for an `Upgrade` header with a byte outside printable ASCII. |
+
+The admin port's `GET /metrics` serves the earlier JSON document: `requests`,
+`cpuMicros` and the `aliases` list.
+
+### Access log
+
+Darban writes one JSON line to stdout for every finished request, with
+`log/slog`. The health and readiness probes on the admin port are not logged.
+Its other log lines stay as they were.
+
+The log never holds up a response. Finished requests queue their line (8192
+at most) for one writer goroutine, which buffers stdout and flushes whenever
+the queue empties and at least every second. When stdout stalls and the queue
+fills, new lines are dropped and counted in `darban_access_log_dropped_total`;
+the request is still served and counted in the metrics. On shutdown, the queue
+is written out after the servers drain, waiting at most 2 seconds.
+
+```json
+{"time":"2026-12-02T10:15:30.123Z","level":"INFO","msg":"request","method":"GET","host":"api.example.net","route":"/shop/items/{id}","service":"shop","outcome":"upstream","status":200,"bytes":512,"duration_ms":12.345,"client_ip":"203.0.113.9","request_headers":{"User-Agent":"sdk/1.2"},"identity":{"X-Zs-Aid":"acct-1"}}
+```
+
+- `route` is the matched contract path template. When no route matched, `path`
+  is logged instead: the request path without its query string, cut to 256
+  bytes.
+- `bytes` is the response body written, `0` for a `HEAD` (the method the
+  caller sent, though Darban asks the upstream with a `GET`), and `duration_ms`
+  runs until the handler returns, so a stream shows its real length.
+- `aborted` is `true`, and only then present, when the response did not finish:
+  the upstream ended a body early, or the caller left mid-stream. `outcome` is
+  then `client_closed` if the caller is gone and `upstream_error` otherwise,
+  and `status` is the one already written, `0` when none was.
+- `client_ip` is the address [Client IP](#client-ip) gives.
+- The query string, `Authorization`, `Cookie`, `Set-Cookie` and
+  `Proxy-Authorization` are never logged.
+
+Configure it in the bindings:
+
+```json
+"accessLog": {
+  "enabled": true,
+  "requestHeaders": ["User-Agent", "X-ZS-MASQ-AID"],
+  "identityHeaders": ["X-ZS-AID", "X-ZS-TID"]
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | `false` turns the access log off; the metrics stay. |
+| `requestHeaders` | none | Request headers logged under `request_headers`, as the caller sent them: canonical names, the first value only, each cut to 256 bytes, absent ones left out. |
+| `identityHeaders` | none | Identity headers logged under `identity`, from the authorizer's answer. Each must be one of `authorization.responseHeaders`. |
+
+`identity` holds the values the authorizer returned, so they can be trusted;
+a caller's copy of the same header is never logged as identity. It is left
+out when the gateway did not authorize the request: an anonymous operation,
+a `backendAuth` service, or a refusal. `requestHeaders` values are the
+caller's own, so list only headers that are safe to keep in logs.
+
+Startup, and a reload, fail on an invalid header name, on `requestHeaders`
+naming `Authorization`, `Cookie`, `Proxy-Authorization` or `Set-Cookie`, on
+`requestHeaders` naming an identity header (one in
+`authorization.responseHeaders`, or under a `stripHeaderPrefixes` prefix),
+whose caller-sent copy the log would otherwise show as if it were trusted
+(list it in `identityHeaders` instead), and on an `identityHeaders` entry that is not in `authorization.responseHeaders`.
+The settings apply on a bindings reload without a restart.
 
 ## Kubernetes discovery and status
 
@@ -811,7 +938,9 @@ must declare anonymous operations explicitly. To serve protected operations,
 configure an authorizer as described above. The
 chart creates a ClusterIP Service. Set `ingress.enabled`, `ingress.namespace`,
 and `ingress.gatewayName` to restrict its traffic port to a Gateway API
-controller's labeled pods.
+controller's labeled pods. That policy also blocks Prometheus from the admin
+and metrics ports, so list the scraper in `metrics.allowFrom` (see
+[Metrics](#metrics)); that opens the metrics port only.
 
 ### HTTPS upstreams
 
@@ -935,8 +1064,9 @@ contract is bad is not served on the new pods (`503` with a bindings entry,
 `404` without) while old pods still serve their last good unit. Darban writes
 nothing to Kubernetes.
 
-Darban has no Prometheus registry, so the rejections appear in `/status` only.
-`GET /metrics` reports request, CPU and [alias](#aliases) counts as JSON.
+Contract rejections appear in `/status` only; the metrics cover requests (see
+[Observability](#observability)). `GET /metrics` on the admin port reports
+request, CPU and [alias](#aliases) counts as JSON.
 
 ### Status
 

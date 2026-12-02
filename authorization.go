@@ -143,6 +143,18 @@ func (g *gateway) authorize(ctx context.Context, authorization string, original 
 	return identity{}, http.StatusServiceUnavailable, ""
 }
 
+// outcomeOfAuthStatus classifies the status the gateway answers with when the
+// authorizer refuses or fails.
+func outcomeOfAuthStatus(status int) string {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return outcomeAuthDenied
+	case http.StatusTooManyRequests:
+		return outcomeAuthThrottled
+	}
+	return outcomeAuthError
+}
+
 func setOriginalRequestHeaders(headers http.Header, r *http.Request) {
 	headers.Set("X-Original-Method", r.Method)
 	headers.Set("X-Original-URI", r.RequestURI)
@@ -154,7 +166,7 @@ func setOriginalRequestHeaders(headers http.Header, r *http.Request) {
 func (g *gateway) authorizeRequest(w http.ResponseWriter, r *http.Request) (identity, bool) {
 	values := r.Header.Values("Authorization")
 	if len(values) != 1 || strings.TrimSpace(values[0]) == "" {
-		writeStatus(w, http.StatusUnauthorized)
+		reject(w, r, http.StatusUnauthorized, outcomeAuthMissing)
 		return identity{}, false
 	}
 	authorization := values[0]
@@ -164,13 +176,24 @@ func (g *gateway) authorizeRequest(w http.ResponseWriter, r *http.Request) (iden
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
+	started := time.Now()
 	caller, status, retry := g.authorize(ctx, authorization, r)
+	state := observationOf(r)
+	// A failed call because the caller left is not the authorizer's
+	// failure, nor a 503 anyone will read.
+	abandoned := r.Context().Err() != nil && status != 0 && outcomeOfAuthStatus(status) == outcomeAuthError
+	g.obs.authzResult(status, abandoned, time.Since(started))
+	if abandoned {
+		abandon(w, r, status)
+		return identity{}, false
+	}
 	if status != 0 {
 		if retry != "" {
 			w.Header().Set("Retry-After", retry)
 		}
-		writeStatus(w, status)
+		reject(w, r, status, outcomeOfAuthStatus(status))
 		return identity{}, false
 	}
+	state.setIdentity(caller.headers)
 	return caller, true
 }
