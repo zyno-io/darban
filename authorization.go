@@ -143,6 +143,18 @@ func (g *gateway) authorize(ctx context.Context, authorization string, original 
 	return identity{}, http.StatusServiceUnavailable, ""
 }
 
+// outcomeOfAuthStatus classifies the status the gateway answers with when the
+// authorizer refuses or fails.
+func outcomeOfAuthStatus(status int) string {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return outcomeAuthDenied
+	case http.StatusTooManyRequests:
+		return outcomeAuthThrottled
+	}
+	return outcomeAuthError
+}
+
 func setOriginalRequestHeaders(headers http.Header, r *http.Request) {
 	headers.Set("X-Original-Method", r.Method)
 	headers.Set("X-Original-URI", r.RequestURI)
@@ -166,20 +178,20 @@ func (g *gateway) authorizeRequest(w http.ResponseWriter, r *http.Request) (iden
 	defer cancel()
 	started := time.Now()
 	caller, status, retry := g.authorize(ctx, authorization, r)
-	g.obs.authzResult(status, time.Since(started))
 	state := observationOf(r)
+	// A failed call because the caller left is not the authorizer's
+	// failure, nor a 503 anyone will read.
+	abandoned := r.Context().Err() != nil && status != 0 && outcomeOfAuthStatus(status) == outcomeAuthError
+	g.obs.authzResult(status, abandoned, time.Since(started))
+	if abandoned {
+		abandon(r)
+		return identity{}, false
+	}
 	if status != 0 {
 		if retry != "" {
 			w.Header().Set("Retry-After", retry)
 		}
-		outcome := outcomeAuthError
-		switch status {
-		case http.StatusUnauthorized, http.StatusForbidden:
-			outcome = outcomeAuthDenied
-		case http.StatusTooManyRequests:
-			outcome = outcomeAuthThrottled
-		}
-		reject(w, r, status, outcome)
+		reject(w, r, status, outcomeOfAuthStatus(status))
 		return identity{}, false
 	}
 	state.setIdentity(caller.headers)

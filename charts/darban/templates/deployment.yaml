@@ -43,7 +43,7 @@ spec:
         {{- end }}
         {{- if .Values.metrics.scrape }}
         prometheus.io/scrape: "true"
-        prometheus.io/port: "8081"
+        prometheus.io/port: "9090"
         prometheus.io/path: /metrics
         {{- end }}
     spec:
@@ -62,6 +62,8 @@ spec:
               containerPort: 8443
             - name: admin
               containerPort: 8081
+            - name: metrics
+              containerPort: 9090
           readinessProbe:
             httpGet:
               path: /readyz

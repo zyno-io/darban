@@ -328,6 +328,15 @@ func (g *gateway) build(compiled candidate) *snapshot {
 func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request) {
 	path, _, _ := strings.Cut(r.RequestURI, "?")
 	state := observationOf(r)
+	// ReverseProxy cannot forward an Upgrade value with a byte outside
+	// printable ASCII and answers 502 without contacting the backend, which
+	// would read as an upstream failure. It is the caller's malformed request.
+	for _, value := range r.Header.Values("Upgrade") {
+		if strings.ContainsFunc(value, func(c rune) bool { return c < 0x20 || c > 0x7e }) {
+			reject(w, r, http.StatusBadRequest, outcomeOther)
+			return
+		}
+	}
 	if active == nil {
 		reject(w, r, http.StatusServiceUnavailable, outcomeUnavailable)
 		return
@@ -483,8 +492,36 @@ func (g *gateway) serviceForPrefix(prefix string) string {
 	return ""
 }
 
+// adminMux is the admin port: status, the probes, the drain hook and the JSON
+// metrics document. The Prometheus metrics are on their own listener, so a
+// scraper never needs to reach this one.
+func (g *gateway) adminMux(active *atomic.Pointer[snapshot], draining, ready *atomic.Bool, requests *atomic.Uint64) *http.ServeMux {
+	probes := http.NewServeMux()
+	probes.HandleFunc("GET /status", g.statusHandler(active, draining))
+	probes.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	probes.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		snapshot := active.Load()
+		if snapshot == nil || draining.Load() || !ready.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintln(w, snapshot.revision)
+	})
+	probes.HandleFunc("GET /drain", func(w http.ResponseWriter, _ *http.Request) {
+		draining.Store(true)
+		log.Print("gateway draining")
+		time.Sleep(3 * time.Second)
+		w.WriteHeader(http.StatusOK)
+	})
+	probes.HandleFunc("GET /metrics", g.metricsJSON(active, requests))
+	return probes
+}
+
 // metricsJSON serves the JSON metrics document: the request count, the CPU
-// time and the alias hits. It predates the Prometheus endpoint.
+// time and the alias hits. It is the admin port's GET /metrics, as it was
+// before the Prometheus endpoint, which has its own listener.
 func (g *gateway) metricsJSON(active *atomic.Pointer[snapshot], requests *atomic.Uint64) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
 		var usage syscall.Rusage
@@ -517,6 +554,7 @@ func main() {
 	checkPrefix := flag.String("prefix", "", "with -check-contract: the service's spec.prefix")
 	cert := flag.String("cert", "/tls/tls.crt", "gateway TLS certificate")
 	key := flag.String("key", "/tls/tls.key", "gateway TLS key")
+	metricsAddr := flag.String("metrics-addr", ":9090", "address of the Prometheus metrics listener, which serves GET /metrics and nothing else")
 	flag.Parse()
 
 	if *checkContract != "" || *checkService != "" || *checkRewrites != "" || *checkUpstream != "" || *checkPrefix != "" {
@@ -625,30 +663,14 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	metricsListener, err := net.Listen("tcp", *metricsAddr)
+	if err != nil {
+		log.Fatal(err)
+	}
 	var draining atomic.Bool
 	var requests atomic.Uint64
 
-	probes := http.NewServeMux()
-	probes.HandleFunc("GET /status", gateway.statusHandler(&active, &draining))
-	probes.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	probes.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
-		snapshot := active.Load()
-		if snapshot == nil || draining.Load() || !reload.ready.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		fmt.Fprintln(w, snapshot.revision)
-	})
-	probes.HandleFunc("GET /drain", func(w http.ResponseWriter, _ *http.Request) {
-		draining.Store(true)
-		log.Print("gateway draining")
-		time.Sleep(3 * time.Second)
-		w.WriteHeader(http.StatusOK)
-	})
-	probes.Handle("GET /metrics", gateway.obs.handler())
-	probes.HandleFunc("GET /metrics.json", gateway.metricsJSON(&active, &requests))
+	probes := gateway.adminMux(&active, &draining, &reload.ready, &requests)
 
 	apiServer := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -671,14 +693,16 @@ func main() {
 		IdleTimeout:       20 * time.Second,
 	}
 	adminServer := &http.Server{Handler: probes, ReadHeaderTimeout: 2 * time.Second}
+	metricsServer := &http.Server{Handler: gateway.obs.metricsMux(), ReadHeaderTimeout: 2 * time.Second}
 	stopping, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	go refreshCertificate(stopping, *cert, *key, &currentCertificate)
 	go gateway.upstreamTLS.run(stopping)
 	gateway.endpoints.run(stopping)
-	failures := make(chan error, 3)
+	failures := make(chan error, 4)
 	go func() { failures <- apiServer.ServeTLS(traffic, "", "") }()
 	go func() { failures <- adminServer.Serve(admin) }()
+	go func() { failures <- metricsServer.Serve(metricsListener) }()
 	go reload.watchBindings(stopping, *bindingsPath, *manifest != "", bindingsRevision, bindingsPollInterval)
 	if current == nil {
 		go reload.watchLocal(stopping, *manifest)
@@ -706,4 +730,9 @@ func main() {
 	if err := adminServer.Shutdown(shutdown); err != nil {
 		log.Printf("admin drain ended: %v", err)
 	}
+	if err := metricsServer.Shutdown(shutdown); err != nil {
+		log.Printf("metrics drain ended: %v", err)
+	}
+	// After the servers drain, so the lines of the last requests are written.
+	gateway.obs.close(2 * time.Second)
 }

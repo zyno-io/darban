@@ -297,6 +297,12 @@ func (g *gateway) reverseProxy(binding serviceBinding, target *url.URL, transpor
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, _ error) {
+			if r.Context().Err() != nil {
+				// The caller left, which the transport reports as an upstream
+				// failure. Nobody is left to read a 502.
+				abandon(r)
+				return
+			}
 			reject(w, r, http.StatusBadGateway, outcomeUpstreamError)
 		},
 	}

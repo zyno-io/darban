@@ -3,9 +3,9 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +22,8 @@ import (
 type lockedBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
+	// flush waits for the access log writer to write what is queued.
+	flush func()
 }
 
 func (b *lockedBuffer) Write(p []byte) (int, error) {
@@ -31,6 +33,9 @@ func (b *lockedBuffer) Write(p []byte) (int, error) {
 }
 
 func (b *lockedBuffer) String() string {
+	if b.flush != nil {
+		b.flush()
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
@@ -83,12 +88,35 @@ type obsRig struct {
 	stream  *httptest.Server
 	// release ends the stream backend's /events response.
 	release chan struct{}
+	// hits counts the requests that reached the shop backend. reached and
+	// authzReached signal a request stuck in the backend or the authorizer
+	// until its caller leaves.
+	hits                  atomic.Int64
+	reached, authzReached chan struct{}
 }
 
 func newObsRig(t *testing.T, options ...func(*upstreamBindings)) *obsRig {
 	t.Helper()
-	r := &obsRig{t: t, logs: new(lockedBuffer), release: make(chan struct{})}
-	r.backend = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) }))
+	r := &obsRig{t: t, logs: new(lockedBuffer), release: make(chan struct{}),
+		reached: make(chan struct{}, 4), authzReached: make(chan struct{}, 4)}
+	r.backend = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		r.hits.Add(1)
+		switch {
+		case q.Header.Get("X-Test-Slow") != "":
+			r.reached <- struct{}{}
+			<-q.Context().Done()
+			return
+		case q.Header.Get("X-Test-Abort") != "":
+			// Promises 100 bytes and ends the response after 7.
+			w.Header().Set("Content-Length", "100")
+			io.WriteString(w, "partial")
+			return
+		}
+		w.WriteHeader(http.StatusTeapot)
+		if q.Header.Get("X-Test-Body") != "" {
+			io.WriteString(w, "0123456789")
+		}
+	}))
 	dead := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	dead.Close()
 	r.stream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
@@ -123,6 +151,9 @@ func newObsRig(t *testing.T, options ...func(*upstreamBindings)) *obsRig {
 			w.WriteHeader(http.StatusTooManyRequests)
 		case "Bearer boom":
 			w.WriteHeader(http.StatusInternalServerError)
+		case "Bearer slow":
+			r.authzReached <- struct{}{}
+			<-q.Context().Done()
 		default:
 			w.Header().Set("X-Id", "verified")
 			if q.Header.Get("Authorization") != "Bearer partial" {
@@ -166,7 +197,8 @@ func newObsRig(t *testing.T, options ...func(*upstreamBindings)) *obsRig {
 	}
 	validateServices(t, bindings)
 	r.h = newSkipHarness(t, bindings)
-	r.h.g.obs.logger = slog.New(slog.NewJSONHandler(r.logs, nil))
+	r.h.g.obs.setOutput(r.logs)
+	r.logs.flush = r.h.g.obs.flush
 	r.h.apply(
 		registration{serviceName: "shop", openAPI: shopAliasContract, rewrites: shopRewrites},
 		registration{serviceName: "sales", openAPI: salesAliasContract, rewrites: "[]"},
@@ -679,5 +711,303 @@ func TestMetricsEndpointsServePrometheusAndJSON(t *testing.T) {
 	if err := json.Unmarshal(res.Body.Bytes(), &document); err != nil || document.Requests != 5 || document.CPUMicros == nil ||
 		len(document.Aliases) == 0 || res.Header().Get("Content-Type") != "application/json" {
 		t.Errorf("/metrics.json %q, %v", res.Body.String(), err)
+	}
+}
+
+func TestMetricsListenerServesOnlyMetricsAndAdminKeepsJSON(t *testing.T) {
+	r := newObsRig(t)
+	r.do("GET", "api.example.net", "/shop/items/7", nil)
+	metrics := r.h.g.obs.metricsMux()
+	res := httptest.NewRecorder()
+	metrics.ServeHTTP(res, httptest.NewRequest("GET", "/metrics", nil))
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "darban_requests_total") ||
+		!strings.HasPrefix(res.Header().Get("Content-Type"), "text/plain") {
+		t.Errorf("metrics listener /metrics: %d %q", res.Code, res.Header().Get("Content-Type"))
+	}
+	// /drain is the one that matters: a scraper must not be able to un-ready
+	// the pod.
+	for _, path := range []string{"/drain", "/status", "/readyz", "/livez", "/metrics.json"} {
+		res = httptest.NewRecorder()
+		metrics.ServeHTTP(res, httptest.NewRequest("GET", path, nil))
+		if res.Code != http.StatusNotFound {
+			t.Errorf("metrics listener GET %s = %d, want 404", path, res.Code)
+		}
+	}
+
+	var draining, ready atomic.Bool
+	var requests atomic.Uint64
+	requests.Store(3)
+	admin := r.h.g.adminMux(&r.h.active, &draining, &ready, &requests)
+	res = httptest.NewRecorder()
+	admin.ServeHTTP(res, httptest.NewRequest("GET", "/metrics", nil))
+	var document struct {
+		Requests  uint64
+		CPUMicros *int64
+		Aliases   []aliasMetric
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &document); err != nil || document.Requests != 3 || document.CPUMicros == nil ||
+		res.Header().Get("Content-Type") != "application/json" {
+		t.Errorf("admin /metrics is not the JSON document: %q, %v", res.Body.String(), err)
+	}
+	res = httptest.NewRecorder()
+	admin.ServeHTTP(res, httptest.NewRequest("GET", "/metrics.json", nil))
+	if res.Code != http.StatusNotFound {
+		t.Errorf("admin /metrics.json = %d, want 404", res.Code)
+	}
+}
+
+// cancelled starts a request to the gateway on a real listener and cancels
+// it once the backend or authorizer signals it holds the request.
+func (r *obsRig) cancelled(target string, headers http.Header, holding chan struct{}) {
+	r.t.Helper()
+	server := r.serve()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", server.URL+target, nil)
+	req.Host = "api.example.net"
+	for name, values := range headers {
+		req.Header[name] = values
+	}
+	done := make(chan error, 1)
+	go func() {
+		res, err := server.Client().Do(req)
+		if err == nil {
+			res.Body.Close()
+		}
+		done <- err
+	}()
+	select {
+	case <-holding:
+	case <-time.After(5 * time.Second):
+		r.t.Fatal("the request never reached the slow side")
+	}
+	cancel()
+	<-done
+}
+
+func TestClientCancelDuringSlowUpstreamIsClientClosed(t *testing.T) {
+	r := newObsRig(t)
+	r.cancelled("/shop/items/7", http.Header{"X-Test-Slow": {"1"}}, r.reached)
+	r.waitFor("the cancelled request", func() bool {
+		return r.sample("darban_requests_total", map[string]string{"outcome": "client_closed", "code": "499"}) == 1
+	})
+	if got := r.sample("darban_requests_total", map[string]string{"outcome": "upstream_error"}); got != 0 {
+		t.Errorf("%v upstream_error requests, want 0", got)
+	}
+	lines := logLines(t, r.logs)
+	if len(lines) != 1 || lines[0]["outcome"] != "client_closed" || lines[0]["status"] != float64(499) || lines[0]["aborted"] != nil {
+		t.Errorf("log %v", lines)
+	}
+}
+
+func TestClientCancelDuringSlowAuthorizerIsClientClosed(t *testing.T) {
+	r := newObsRig(t)
+	r.cancelled("/shop/tabs/1/receipt", bearer("slow"), r.authzReached)
+	r.waitFor("the cancelled request", func() bool {
+		return r.sample("darban_requests_total", map[string]string{"outcome": "client_closed", "code": "499"}) == 1
+	})
+	if got := r.sample("darban_authz_duration_seconds", map[string]string{"result": "client_closed"}); got != 1 {
+		t.Errorf("%v client_closed authz observations, want 1", got)
+	}
+	if got := r.sample("darban_authz_duration_seconds", map[string]string{"result": "error"}); got != 0 {
+		t.Errorf("%v error authz observations, want 0", got)
+	}
+	if got := r.sample("darban_requests_total", map[string]string{"outcome": "auth_error"}); got != 0 {
+		t.Errorf("%v auth_error requests, want 0", got)
+	}
+}
+
+func TestMalformedUpgradeIsRejectedBeforeProxying(t *testing.T) {
+	r := newObsRig(t)
+	for _, value := range []string{"\xff", "web\x00socket", "web\tsocket", "websocketé"} {
+		status, line := r.do("GET", "api.example.net", "/shop/items/7", http.Header{"Upgrade": {value}})
+		if status != http.StatusBadRequest || line["outcome"] != "other" {
+			t.Errorf("Upgrade %q: %d %v, want 400 other", value, status, line["outcome"])
+		}
+	}
+	if hits := r.hits.Load(); hits != 0 {
+		t.Errorf("the backend was hit %d times", hits)
+	}
+	if status, _ := r.do("GET", "api.example.net", "/shop/items/7", http.Header{"Upgrade": {"websocket"}}); status == http.StatusBadRequest {
+		t.Error("a valid Upgrade was rejected")
+	}
+}
+
+// blockedWriter is a stdout that stops answering once written to.
+type blockedWriter struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
+	lines   int
+}
+
+func (w *blockedWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.entered) })
+	<-w.release
+	w.mu.Lock()
+	w.lines += bytes.Count(p, []byte("\n"))
+	w.mu.Unlock()
+	return len(p), nil
+}
+
+func TestBlockedAccessLogNeverDelaysResponsesAndDropsAreCounted(t *testing.T) {
+	r := newObsRig(t)
+	out := &blockedWriter{entered: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(func() {
+		select {
+		case <-out.release:
+		default:
+			close(out.release)
+		}
+	})
+	const queue = 4
+	r.h.g.obs.access = newAccessLog(out, queue)
+	send := func() {
+		res := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "/shop/items/7", nil)
+		req.Host = "api.example.net"
+		r.h.g.handle(r.h.active.Load(), res, req)
+		if res.Code != http.StatusTeapot {
+			t.Errorf("status %d", res.Code)
+		}
+	}
+	// The first line gets the writer stuck inside the write; from then on
+	// exactly the queue's size is kept.
+	send()
+	select {
+	case <-out.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the writer never wrote")
+	}
+	const sent = 20
+	started := time.Now()
+	for range sent {
+		send()
+	}
+	if took := time.Since(started); took > 2*time.Second {
+		t.Errorf("%d requests took %v behind a blocked log", sent, took)
+	}
+	if got := r.sample("darban_access_log_dropped_total", nil); got != sent-queue {
+		t.Errorf("dropped %v lines, want %d", got, sent-queue)
+	}
+	if got := r.sample("darban_requests_total", map[string]string{"outcome": "upstream"}); got != sent+1 {
+		t.Errorf("counted %v requests, want %d: drops lose log lines only", got, sent+1)
+	}
+	close(out.release)
+	r.h.g.obs.flush()
+	out.mu.Lock()
+	defer out.mu.Unlock()
+	if out.lines != 1+queue {
+		t.Errorf("%d lines written, want %d", out.lines, 1+queue)
+	}
+}
+
+func TestShutdownWritesTheQueuedLinesAndBoundsAStuckWriter(t *testing.T) {
+	r := newObsRig(t)
+	r.do("GET", "api.example.net", "/shop/items/7", nil)
+	for range 3 {
+		req := httptest.NewRequest("GET", "/shop/items/7", nil)
+		req.Host = "api.example.net"
+		r.h.g.handle(r.h.active.Load(), httptest.NewRecorder(), req)
+	}
+	r.h.g.obs.close(5 * time.Second)
+	if got := strings.Count(r.logs.buf.String(), "\n"); got != 4 {
+		t.Errorf("%d lines after close, want 4", got)
+	}
+	out := &blockedWriter{entered: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(func() { close(out.release) })
+	r.h.g.obs.access = newAccessLog(out, 4)
+	req := httptest.NewRequest("GET", "/shop/items/7", nil)
+	req.Host = "api.example.net"
+	r.h.g.handle(r.h.active.Load(), httptest.NewRecorder(), req)
+	started := time.Now()
+	r.h.g.obs.close(100 * time.Millisecond)
+	if took := time.Since(started); took > 2*time.Second {
+		t.Errorf("close took %v against a stuck writer", took)
+	}
+}
+
+func TestAbortedResponseIsLoggedAsUpstreamError(t *testing.T) {
+	r := newObsRig(t)
+	server := r.serve()
+	req, _ := http.NewRequest("GET", server.URL+"/shop/items/7", nil)
+	req.Host = "api.example.net"
+	req.Header.Set("X-Test-Abort", "1")
+	res, err := server.Client().Do(req)
+	if err == nil {
+		_, err = io.ReadAll(res.Body)
+		res.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("the client read a complete body")
+	}
+	r.waitFor("the aborted request", func() bool {
+		return r.sample("darban_requests_total", map[string]string{"outcome": "upstream_error"}) == 1
+	})
+	lines := logLines(t, r.logs)
+	if len(lines) != 1 || lines[0]["aborted"] != true || lines[0]["outcome"] != "upstream_error" || lines[0]["bytes"] != float64(7) {
+		t.Errorf("log %v", lines)
+	}
+	// A request that completes has no aborted field.
+	if _, line := r.do("GET", "api.example.net", "/shop/items/7", nil); line["aborted"] != nil {
+		t.Errorf("a finished request logged aborted: %v", line)
+	}
+}
+
+func TestAbortedBeforeAnyStatusIsRecordedAsStatusZero(t *testing.T) {
+	r := newObsRig(t)
+	g := r.h.g
+	req := httptest.NewRequest("GET", "/shop/items/7", nil)
+	req.Host = "api.example.net"
+	ctx, cancel := context.WithCancel(req.Context())
+	cancel()
+	req = req.WithContext(ctx)
+	// serve panicked, as a stream cut short does, before writing a status.
+	o := &requestObservation{ResponseWriter: httptest.NewRecorder(), obs: g.obs, start: time.Now(), service: "shop",
+		inFlight: g.obs.inFlight.WithLabelValues("shop"), outcome: outcomeUpstream}
+	o.inFlight.Inc()
+	o.finish(g, req)
+	lines := logLines(t, r.logs)
+	if len(lines) != 1 || lines[0]["status"] != float64(0) || lines[0]["aborted"] != true || lines[0]["outcome"] != "client_closed" {
+		t.Errorf("log %v", lines)
+	}
+	if got := r.sample("darban_requests_total", map[string]string{"outcome": "client_closed", "code": "0"}); got != 1 {
+		t.Errorf("code 0 requests %v, want 1", got)
+	}
+}
+
+func TestAccessLogRequestHeadersRejectIdentityHeaders(t *testing.T) {
+	parse := func(accessLog string) error {
+		raw := `{"hostname": "api.example.net", "authz": "http://127.0.0.1:9", "authorization": {"path": "/authz", "responseHeaders": ["X-Id"], "stripHeaderPrefixes": ["X-Zs-"]}, "accessLog": ` +
+			accessLog + `}`
+		_, err := parseBindings([]byte(raw), "bindings.json", true, false)
+		return err
+	}
+	for name, accessLog := range map[string]string{
+		"response header":         `{"requestHeaders": ["x-id"]}`,
+		"stripped prefix":         `{"requestHeaders": ["X-ZS-MASQ-AID"]}`,
+		"stripped prefix, canon.": `{"requestHeaders": ["X-Zs-Tid"]}`,
+	} {
+		err := parse(accessLog)
+		if err == nil || !strings.Contains(err.Error(), "identity header") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if err := parse(`{"requestHeaders": ["User-Agent"], "identityHeaders": ["X-Id"]}`); err != nil {
+		t.Errorf("a plain request header was rejected: %v", err)
+	}
+}
+
+func TestHeadRequestsLogZeroBytes(t *testing.T) {
+	r := newObsRig(t)
+	body := http.Header{"X-Test-Body": {"1"}}
+	if _, line := r.do("GET", "api.example.net", "/shop/items/7", body); line["bytes"] != float64(10) {
+		t.Fatalf("GET bytes %v, want 10", line["bytes"])
+	}
+	// Darban sends a GET upstream for a HEAD, and the body that comes back is
+	// not sent on; the log follows what the caller was sent.
+	if status, line := r.do("HEAD", "api.example.net", "/shop/items/7", body); status != http.StatusTeapot || line["bytes"] != float64(0) || line["method"] != "HEAD" {
+		t.Errorf("HEAD: %d %v", status, line)
 	}
 }
