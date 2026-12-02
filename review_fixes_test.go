@@ -317,7 +317,7 @@ func TestTLSHandshakeTimeoutFreesConnectionSlots(t *testing.T) {
 			}()
 		}
 		wg.Wait()
-		// 80 attempts exceed MaxConnsPerHost (64), so slots must be released.
+		// 80 attempts exceed MaxIdleConnsPerHost (64), so slots must be released.
 		if elapsed := time.Since(start); elapsed > 3*time.Second {
 			t.Fatalf("wave %d took %v", wave, elapsed)
 		}
