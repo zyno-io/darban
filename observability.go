@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -61,6 +62,8 @@ type observer struct {
 	authz    *prometheus.HistogramVec
 	aliases  *prometheus.CounterVec
 	dropped  prometheus.Counter
+	// statusOnce guards the one-time registration of the status collector.
+	statusOnce sync.Once
 	// unserved is the in-flight gauge of requests with no service yet.
 	unserved prometheus.Gauge
 }

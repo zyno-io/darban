@@ -496,6 +496,7 @@ func (g *gateway) serviceForPrefix(prefix string) string {
 // metrics document. The Prometheus metrics are on their own listener, so a
 // scraper never needs to reach this one.
 func (g *gateway) adminMux(active *atomic.Pointer[snapshot], draining, ready *atomic.Bool, requests *atomic.Uint64) *http.ServeMux {
+	g.obs.registerStatus(g, active, draining)
 	probes := http.NewServeMux()
 	probes.HandleFunc("GET /status", g.statusHandler(active, draining))
 	probes.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
