@@ -747,6 +747,13 @@ admin port.
 | `darban_authz_duration_seconds` | `result` | Histogram of the authorizer call: `allowed`, `denied` (`401` or `403`), `throttled` (`429`), `error` (`503`) or `client_closed` (the caller left during the call). A request refused without a call is not observed. |
 | `darban_alias_requests_total` | `service`, `method`, `path` | Requests each [alias](#aliases) routed. |
 | `darban_access_log_dropped_total` | | [Access log](#access-log) lines dropped because the queue was full or a write to the log failed. |
+| `darban_ready` | | `1` when `/status` reports ready, `0` while starting or draining. |
+| `darban_revision_info` | `bindings`, `contract` | Always `1`. The first 12 hex characters of the active bindings and contract revisions; replicas that disagree show different labels. |
+| `darban_contract_rejected` | `service` | `1` while the service's latest contract is rejected (its last good contract keeps serving), else `0`. |
+| `darban_contract_state` | `service`, `state` | `1` for the service's current state: `serving`, `serving_last_good`, `not_installed`, `closed` or `disabled`. |
+| `darban_contract_routes` | `service` | Public operations the active snapshot routes for the service. |
+| `darban_bindings_reload_failed` | | `1` while a bindings reload failure is recorded. It clears when the bindings file returns to the active content, not on a later successful reload of different content. |
+| `darban_upstream_ready` | `service`, `role` | `1` when the `primary` or `debug` upstream has ready endpoints (or is a local target), `0` when it has none or is not yet known. A role with no origin is not exported. |
 
 The duration buckets are 5, 10, 25, 50, 100, 250, 500 ms and 1, 2.5, 5, 10, 30 s.
 

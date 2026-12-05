@@ -107,53 +107,59 @@ type statusResponse struct {
 
 func (g *gateway) statusHandler(active *atomic.Pointer[snapshot], draining *atomic.Bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
-		snapshot := active.Load()
-		// Report the bindings that serve: the active snapshot's, or before the
-		// first snapshot the latest accepted ones.
-		g := g
-		if snapshot != nil && snapshot.gateway != nil {
-			g = snapshot.gateway
-		} else if current := g.bindingsStatus.current.Load(); current != nil {
-			g = current
-		}
-		stopping := draining.Load()
-		report := statusResponse{Status: "ready", Ready: snapshot != nil && !stopping}
-		report.BindingsRevision = g.bindingsRevision
-		if !g.bindingsLoadedAt.IsZero() {
-			report.BindingsLoadedAt = g.bindingsLoadedAt.UTC().Format(time.RFC3339)
-		}
-		report.LastBindingsError, report.BindingsWarnings = g.bindingsStatus.read()
-		report.Upstreams = append(report.Upstreams, upstreamStatus{"authz", "authorization", g.endpoints.state(g.bindings.Authz)})
-		// Contracts can add upstreams at runtime, so merge the served ones.
-		services := maps.Clone(g.bindings.Services)
-		if snapshot != nil {
-			if services == nil {
-				services = make(map[string]serviceBinding)
-			}
-			maps.Copy(services, snapshot.services)
-		}
-		for _, name := range slices.Sorted(maps.Keys(services)) {
-			binding := services[name]
-			report.Upstreams = append(report.Upstreams,
-				upstreamStatus{name, "primary", g.endpoints.state(binding.Origin)},
-				upstreamStatus{name, "debug", g.endpoints.state(binding.DebugOrigin)},
-			)
-		}
-		report.Contracts = g.contractStatus.list()
-		if snapshot != nil {
-			report.ContractRevision = snapshot.revision
-			report.ContractServices = snapshot.contractServices
-			report.RouteCount = len(snapshot.routes)
-		}
-		code := http.StatusOK
-		if stopping {
-			report.Status, code = "draining", http.StatusServiceUnavailable
-		} else if snapshot == nil {
-			report.Status, code = "starting", http.StatusServiceUnavailable
-		}
+		report, code := g.buildStatus(active, draining)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(code)
 		json.NewEncoder(w).Encode(report)
 	}
+}
+
+// buildStatus is the /status document and its HTTP status code. The handler
+// and the status metrics both read it, so they cannot disagree.
+func (g *gateway) buildStatus(active *atomic.Pointer[snapshot], draining *atomic.Bool) (statusResponse, int) {
+	snapshot := active.Load()
+	// Report the bindings that serve: the active snapshot's, or before the
+	// first snapshot the latest accepted ones.
+	if snapshot != nil && snapshot.gateway != nil {
+		g = snapshot.gateway
+	} else if current := g.bindingsStatus.current.Load(); current != nil {
+		g = current
+	}
+	stopping := draining.Load()
+	report := statusResponse{Status: "ready", Ready: snapshot != nil && !stopping}
+	report.BindingsRevision = g.bindingsRevision
+	if !g.bindingsLoadedAt.IsZero() {
+		report.BindingsLoadedAt = g.bindingsLoadedAt.UTC().Format(time.RFC3339)
+	}
+	report.LastBindingsError, report.BindingsWarnings = g.bindingsStatus.read()
+	report.Upstreams = append(report.Upstreams, upstreamStatus{"authz", "authorization", g.endpoints.state(g.bindings.Authz)})
+	// Contracts can add upstreams at runtime, so merge the served ones.
+	services := maps.Clone(g.bindings.Services)
+	if snapshot != nil {
+		if services == nil {
+			services = make(map[string]serviceBinding)
+		}
+		maps.Copy(services, snapshot.services)
+	}
+	for _, name := range slices.Sorted(maps.Keys(services)) {
+		binding := services[name]
+		report.Upstreams = append(report.Upstreams,
+			upstreamStatus{name, "primary", g.endpoints.state(binding.Origin)},
+			upstreamStatus{name, "debug", g.endpoints.state(binding.DebugOrigin)},
+		)
+	}
+	report.Contracts = g.contractStatus.list()
+	if snapshot != nil {
+		report.ContractRevision = snapshot.revision
+		report.ContractServices = snapshot.contractServices
+		report.RouteCount = len(snapshot.routes)
+	}
+	code := http.StatusOK
+	if stopping {
+		report.Status, code = "draining", http.StatusServiceUnavailable
+	} else if snapshot == nil {
+		report.Status, code = "starting", http.StatusServiceUnavailable
+	}
+	return report, code
 }
