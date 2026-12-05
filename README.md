@@ -749,11 +749,11 @@ admin port.
 | `darban_access_log_dropped_total` | | [Access log](#access-log) lines dropped because the queue was full or a write to the log failed. |
 | `darban_ready` | | `1` when `/status` reports ready, `0` while starting or draining. |
 | `darban_revision_info` | `bindings`, `contract` | Always `1`. The first 12 hex characters of the active bindings and contract revisions; replicas that disagree show different labels. |
-| `darban_contract_rejected` | `service` | `1` while the service's latest contract is rejected (its last good contract keeps serving), else `0`. |
+| `darban_contract_rejected` | `service` | `1` while the service's latest contract is rejected (its last good contract keeps serving, if it has one), else `0`. |
 | `darban_contract_state` | `service`, `state` | `1` for the service's current state: `serving`, `serving_last_good`, `not_installed`, `closed` or `disabled`. |
 | `darban_contract_routes` | `service` | Public operations the active snapshot routes for the service. |
 | `darban_bindings_reload_failed` | | `1` while the latest bindings reload was rejected. |
-| `darban_upstream_ready` | `service`, `role` | `1` when the `primary` or `debug` upstream has ready endpoints (or is a local target), `0` when it has none or is not yet known. A role with no origin is not exported. |
+| `darban_upstream_ready` | `service`, `role` | `1` when the `primary` or `debug` upstream of a service, or the authorizer (`service="authz"`, `role="authorization"`), has ready endpoints (or is a local target), `0` when it has none or is not yet known. A role with no origin is not exported. |
 
 The duration buckets are 5, 10, 25, 50, 100, 250, 500 ms and 1, 2.5, 5, 10, 30 s.
 
@@ -762,6 +762,9 @@ request's prefix (or alternate host), and `none` when none was identified,
 such as for an unknown host or the OpenAPI document. For a rewrite or an
 alias, that is the service whose public path it is, not the one it targets.
 `code` is the numeric status. No path, host or header value is a label.
+The `service` label of the status metrics (`darban_contract_*`,
+`darban_upstream_ready`) comes from the bindings, the GatewayContract names
+(validated, one per resource) and `authz`, never from request input.
 
 `outcome` says who decided the response:
 
@@ -993,7 +996,7 @@ A request is served entirely by one bindings revision, and readiness never
 changes during a reload. On any error, the active bindings keep serving, and
 the error is logged once and shown in `/status` as `lastBindingsError`, with
 the `revision` of the rejected content (none when the file could not be
-read). It clears when the file returns to the active content. Only new
+read). It clears on the next successful reload, or when the file returns to the active content. Only new
 content is parsed: a file that does not parse, validate or hot-swap is not tried again until its
 content changes. A failure that does not depend on the content, such as
 contracts that cannot be read, is retried on the next read. A reload does not
@@ -1080,8 +1083,8 @@ request, CPU and [alias](#aliases) counts as JSON.
 `GET /status` on the private admin port (8081) reports the active revision,
 the bindings (`bindingsRevision`, the SHA-256 of the active file,
 `bindingsLoadedAt`, `lastBindingsError` with its message, time and rejected
-revision, which stays after a later reload succeeds and clears when the file
-returns to the active content, and `bindingsWarnings` from the latest reload), route count, and EndpointSlice state
+revision, which clears on any successful reload or when the file returns to
+the active content, and `bindingsWarnings` from the latest reload), route count, and EndpointSlice state
 for the authorizer and each backend,
 including the upstreams that contracts add at runtime. Darban watches every
 EndpointSlice in its own namespace, and the Services named in `bindings` in

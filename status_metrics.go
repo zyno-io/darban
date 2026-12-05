@@ -9,8 +9,9 @@ import (
 // statusCollector reports the facts of /status as gauges, computed from the
 // same statusResponse at every scrape, so it holds no state of its own and
 // always reads the current gateway and snapshot. Its label sets are closed:
-// service names and states come from the bindings and the code, never from a
-// caller.
+// service labels come from the bindings, the GatewayContract names (validated,
+// one per resource) and "authz", and states and roles from the code, never
+// from request input.
 type statusCollector struct {
 	build func() statusResponse
 

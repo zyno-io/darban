@@ -1135,3 +1135,25 @@ func testutilCounter(t *testing.T, o *observer, name string) float64 {
 	t.Fatalf("no metric %s", name)
 	return 0
 }
+
+// The status gauges are on the metrics listener because the admin mux's
+// production wiring registers them, and they follow the flag that mux's
+// /drain sets.
+func TestAdminMuxRegistersTheStatusMetrics(t *testing.T) {
+	r := newObsRig(t)
+	var draining, ready atomic.Bool
+	var requests atomic.Uint64
+	r.h.g.adminMux(&r.h.active, &draining, &ready, &requests)
+	scrape := func() string {
+		res := httptest.NewRecorder()
+		r.h.g.obs.metricsMux().ServeHTTP(res, httptest.NewRequest("GET", "/metrics", nil))
+		return res.Body.String()
+	}
+	if body := scrape(); !strings.Contains(body, "\ndarban_ready 1\n") {
+		t.Errorf("ready gauge missing or not 1:\n%s", body)
+	}
+	draining.Store(true)
+	if body := scrape(); !strings.Contains(body, "\ndarban_ready 0\n") {
+		t.Errorf("ready gauge not 0 while draining:\n%s", body)
+	}
+}
