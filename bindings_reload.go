@@ -223,6 +223,8 @@ func (r *reconciler) watchBindings(ctx context.Context, path string, local bool,
 		for _, warning := range warnings {
 			log.Printf("bindings reload warning: %s", warning)
 		}
+		// The reload succeeded, so the earlier rejection no longer applies.
+		status.clear()
 		current, failed, reported = next, "", ""
 	}
 }

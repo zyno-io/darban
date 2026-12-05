@@ -34,7 +34,7 @@ func newStatusCollector(build func() statusResponse) *statusCollector {
 		routes: prometheus.NewDesc("darban_contract_routes",
 			"Public operations the active snapshot routes for the service.", []string{"service"}, nil),
 		bindingsFailed: prometheus.NewDesc("darban_bindings_reload_failed",
-			"1 while a bindings reload failure is recorded, 0 otherwise. The failure clears when the bindings file returns to the active content; a later successful reload of different content does not clear it.",
+			"1 while the latest bindings reload was rejected, 0 otherwise.",
 			nil, nil),
 		upstream: prometheus.NewDesc("darban_upstream_ready",
 			"1 when the upstream has ready endpoints (or is a local target), 0 when it has none or its endpoints are not yet known. Roles with no origin configured are not exported.",

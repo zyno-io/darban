@@ -166,3 +166,50 @@ func TestStatusMetricsAreOnlyOnTheMetricsPortAndNilObserverIsSafe(t *testing.T) 
 	var none *observer
 	none.registerStatus(r.h.g, &r.h.active, &r.draining)
 }
+
+func TestBindingsReloadFailureClearsOnASuccessfulReload(t *testing.T) {
+	origin := teapotUpstream(t)
+	r := newReloadRig(t, reloadBindingsJSON(origin, ""))
+	var draining atomic.Bool
+	r.first.obs.registerStatus(r.first, &r.active, &draining)
+	failed := func() float64 { return gaugeSeries(t, r.first.obs, "darban_bindings_reload_failed")[""] }
+	r.files.write(reloadBindingsJSON(origin, `, "prefix": "/Bad"`))
+	r.waitFor("error", func() bool { return r.status().LastBindingsError != nil })
+	if failed() != 1 {
+		t.Fatalf("rejected reload: gauge %v, want 1", failed())
+	}
+	r.files.write(reloadBindingsJSON(origin, `, "enabled": false`))
+	r.waitFor("error cleared", func() bool { return r.status().LastBindingsError == nil })
+	if failed() != 0 {
+		t.Errorf("after a successful reload: gauge %v, want 0", failed())
+	}
+}
+
+func TestAuthorizerUpstreamIsExported(t *testing.T) {
+	for name, tc := range map[string]struct {
+		authz string
+		want  float64
+	}{
+		"local":   {"http://127.0.0.1:3000", 1},
+		"unknown": {"http://authz.metrics.svc.cluster.local:3000", 0},
+	} {
+		bindings := originBindings(teapotUpstream(t), "alpha")
+		bindings.Authz = tc.authz
+		h := newSkipHarness(t, bindings)
+		h.apply(contractFor("alpha", "/items", "listAlpha"))
+		var draining atomic.Bool
+		h.g.obs.registerStatus(h.g, &h.active, &draining)
+		got, ok := gaugeSeries(t, h.g.obs, "darban_upstream_ready")["role=authorization,service=authz"]
+		if !ok || got != tc.want {
+			t.Errorf("%s: authz upstream %v (present %v), want %v", name, got, ok, tc.want)
+		}
+	}
+	// No authorizer configured: nothing is exported for it.
+	h := newSkipHarness(t, originBindings(teapotUpstream(t), "alpha"))
+	h.apply(contractFor("alpha", "/items", "listAlpha"))
+	var draining atomic.Bool
+	h.g.obs.registerStatus(h.g, &h.active, &draining)
+	if _, ok := gaugeSeries(t, h.g.obs, "darban_upstream_ready")["role=authorization,service=authz"]; ok {
+		t.Error("authz exported without an authorizer")
+	}
+}
