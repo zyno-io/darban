@@ -485,13 +485,22 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 	}
 	target := upstreamPath(registered.path, match.params)
 	rawTarget := upstreamRawPath(registered.path, match.params, registered.encodedSlash)
-	if strings.HasSuffix(r.URL.Path, "/") && !strings.HasSuffix(target, "/") {
-		// The matcher allows one trailing slash, and the backend still sees
-		// it, as it did on the direct routes.
-		target += "/"
-		if rawTarget != "" {
-			rawTarget += "/"
+	// The matcher allows one trailing slash, and the backend still sees it, as
+	// it did on the direct routes. With an encoded-slash parameter the raw
+	// forms decide: a decoded value can end in a / of its own.
+	if rawTarget != "" {
+		if strings.HasSuffix(path, "/") && !strings.HasSuffix(rawTarget, "/") {
+			target, rawTarget = target+"/", rawTarget+"/"
 		}
+		// Fail closed: Go sends RawPath only while it is a valid encoding of
+		// Path, and otherwise re-escapes Path, which would send a flagged /
+		// literally.
+		if (&url.URL{Path: target, RawPath: rawTarget}).EscapedPath() != rawTarget {
+			reject(w, r, http.StatusNotFound, outcomeNoRoute)
+			return
+		}
+	} else if strings.HasSuffix(r.URL.Path, "/") && !strings.HasSuffix(target, "/") {
+		target += "/"
 	}
 	// Anonymous operations and backendAuth services leave authorization to
 	// the backend, with the caller's Authorization.

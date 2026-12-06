@@ -524,11 +524,19 @@ The default does not change, and the opt-in is narrow:
   consecutive one. A value with a `.` or `..` between slashes (`a%2F..%2Fb`)
   returns `404`, as do `\`, `%5C`, a raw `//` and a dot segment anywhere else
   in the path.
-- The backend gets the value still encoded: every character but an unreserved
-  one (`A-Z a-z 0-9 - . _ ~`) is percent-encoded, so `dhMm+x/c=` is sent as
-  `dhMm%2Bx%2Fc%3D`, in the request line's path (Go's `URL.RawPath`). Other
-  segments are sent as before. `X-Original-URI` and the access log keep the
-  caller's spelling.
+- The backend gets the value still encoded: the path is escaped as for any
+  other request, except that a `/` inside the value is sent as `%2F`, so
+  `dhMm+x/c=` is sent as `dhMm+x%2Fc=` (Go's `URL.RawPath`). A value without
+  a `/` is sent byte for byte as it would be without the opt-in.
+  `X-Original-URI` and the access log keep the caller's spelling. If Darban
+  cannot build a path whose escaped form keeps the `%2F`, it returns `404`
+  rather than send a literal `/`.
+- The backend must route on the raw path and decode parameters only after
+  matching. Express, find-my-way (Fastify) and Go 1.22+ `ServeMux` do; nginx
+  `location` matching and a `ServeMux` before Go 1.22 decode first, so they
+  see a `/` and may route the request elsewhere. Do not flag a parameter on
+  such a backend. `longResponsePaths` are matched on the escaped path, so a
+  flagged `/` is not a separator there.
 - A CORS preflight for the operation answers as it does without `%2F`.
 
 The marker must be a boolean, on an `in: path` parameter that names a whole

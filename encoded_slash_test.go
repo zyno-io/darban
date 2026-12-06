@@ -1,8 +1,12 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -98,11 +102,14 @@ func (r *encodedSlashRig) do(method, host, target string, headers map[string]str
 func TestEncodedSlashReachesUpstreamEncoded(t *testing.T) {
 	r := newEncodedSlashRig(t)
 	for _, test := range []struct{ target, raw string }{
-		{"/shop/credentials/dhMm%2Bx7%2Fc%3D/wrapped-keys", "/credentials/dhMm%2Bx7%2Fc%3D/wrapped-keys"},
-		{"/shop/credentials/dhMm%2bx7%2fc%3d/wrapped-keys", "/credentials/dhMm%2Bx7%2Fc%3D/wrapped-keys"},
+		{"/shop/credentials/dhMm%2Bx7%2Fc%3D/wrapped-keys", "/credentials/dhMm+x7%2Fc=/wrapped-keys"},
+		{"/shop/credentials/dhMm%2bx7%2fc%3d/wrapped-keys", "/credentials/dhMm+x7%2Fc=/wrapped-keys"},
+		{"/shop/credentials/a%2F/wrapped-keys", "/credentials/a%2F/wrapped-keys"},
+		{"/shop/credentials/a%252F/wrapped-keys", "/credentials/a%252F/wrapped-keys"},
 		{"/shop/credentials/a%2F%2Fb/wrapped-keys", "/credentials/a%2F%2Fb/wrapped-keys"},
 		{"/shop/credentials/%2Fab%2F/wrapped-keys", "/credentials/%2Fab%2F/wrapped-keys"},
 		{"/shop/credentials/a%2Fb/wrapped-keys/", "/credentials/a%2Fb/wrapped-keys/"},
+		{"/shop/credentials/a%2F/wrapped-keys/", "/credentials/a%2F/wrapped-keys/"},
 		{"/shop/credentials/a%2Fb", "/credentials/a%2Fb"},
 		{"/shop/refs/a%2Fb", "/refs/a%2Fb"},
 		{"/shop/a/p%2Fq/b/r", "/a/p%2Fq/b/r"},
@@ -111,13 +118,23 @@ func TestEncodedSlashReachesUpstreamEncoded(t *testing.T) {
 		if strings.HasSuffix(test.target, "a%2Fb") && strings.Contains(test.target, "credentials") {
 			method = "DELETE"
 		}
-		if res := r.do(method, "api.example.net", test.target, nil); res.Code != http.StatusTeapot || len(r.raw) != 1 || r.raw[0] != test.raw {
-			t.Errorf("%s %s = %d raw %q, want %q", method, test.target, res.Code, r.raw, test.raw)
+		res := r.do(method, "api.example.net", test.target, nil)
+		if res.Code != http.StatusTeapot || len(r.esc) != 1 {
+			t.Errorf("%s %s = %d upstream %q", method, test.target, res.Code, r.esc)
+			continue
+		}
+		// What the upstream received on the wire, and its segment count.
+		wire := strings.SplitN(r.esc[0], "|", 2)[1]
+		if wire != test.raw || strings.Count(wire, "/") != strings.Count(test.raw, "/") {
+			t.Errorf("%s %s sent %q, want %q", method, test.target, wire, test.raw)
+		}
+		if r.raw[0] != "" && (&url.URL{Path: strings.SplitN(r.esc[0], "|", 2)[0], RawPath: r.raw[0]}).EscapedPath() != r.raw[0] {
+			t.Errorf("%s %s: RawPath %q is not an encoding of Path", method, test.target, r.raw[0])
 		}
 	}
 	// The decoded path still has the slash; the wire carries it encoded.
 	r.do("GET", "api.example.net", "/shop/credentials/dhMm%2Bx7%2Fc%3D/wrapped-keys", nil)
-	if len(r.esc) != 1 || !strings.HasPrefix(r.esc[0], "/credentials/dhMm+x7/c=/wrapped-keys|/credentials/dhMm%2Bx7%2Fc%3D/wrapped-keys") {
+	if len(r.esc) != 1 || !strings.HasPrefix(r.esc[0], "/credentials/dhMm+x7/c=/wrapped-keys|/credentials/dhMm+x7%2Fc=/wrapped-keys") {
 		t.Errorf("upstream saw %q", r.esc)
 	}
 	// A path without an encoded slash is sent as before.
@@ -126,7 +143,7 @@ func TestEncodedSlashReachesUpstreamEncoded(t *testing.T) {
 	}
 	// Legacy (alternate) host routing.
 	if res := r.do("GET", "shop.example.net", "/credentials/dhMm%2Bx7%2Fc%3D/wrapped-keys", nil); res.Code != http.StatusTeapot ||
-		len(r.raw) != 1 || r.raw[0] != "/credentials/dhMm%2Bx7%2Fc%3D/wrapped-keys" {
+		len(r.raw) != 1 || r.raw[0] != "/credentials/dhMm+x7%2Fc=/wrapped-keys" {
 		t.Errorf("alternate host = %d raw %q", res.Code, r.raw)
 	}
 }
@@ -253,5 +270,232 @@ func TestCanonicalEncodedPath(t *testing.T) {
 	// Without an encoded slash the strict check is unchanged.
 	if canonicalPath("/a/b%2Fc", "/a/b/c") || !canonicalPath("/a/b%20c", "/a/b c") {
 		t.Error("canonicalPath changed")
+	}
+}
+
+// Flagged values without an encoded slash go out byte for byte as they would
+// on an unflagged parameter.
+func TestEncodedSlashFlaggedValueWithoutSlashIsUnchanged(t *testing.T) {
+	r := newEncodedSlashRig(t)
+	for _, test := range []struct{ value, wire string }{
+		{"a+b=c;d", "a+b=c;d"}, {"a%2Bb%3Dc%3Bd", "a+b=c;d"}, {"a%20b", "a%20b"}, {"a%252Fb", "a%252Fb"},
+		{"x~y.z_-", "x~y.z_-"}, {"%2A", "%2A"}, {"*", "%2A"}, {"a%2Fb+c;d%3D", "a%2Fb+c;d="},
+	} {
+		flagged := r.do("GET", "api.example.net", "/shop/credentials/"+test.value+"/wrapped-keys", nil)
+		flaggedWire := strings.SplitN(r.esc[0], "|", 2)[1]
+		plain := r.do("GET", "api.example.net", "/shop/plain/"+test.value+"/keys", nil)
+		if test.wire != "a%2Fb+c;d=" && plain.Code == http.StatusTeapot {
+			plainWire := strings.SplitN(r.esc[0], "|", 2)[1]
+			if strings.Replace(plainWire, "/plain/", "/credentials/", 1) != strings.Replace(flaggedWire, "/wrapped-keys", "/keys", 1) &&
+				strings.Replace(flaggedWire, "/wrapped-keys", "/keys", 1) != strings.Replace(plainWire, "/plain/", "/credentials/", 1) {
+				t.Errorf("%q: flagged %q, unflagged %q", test.value, flaggedWire, plainWire)
+			}
+		}
+		if flagged.Code != http.StatusTeapot || flaggedWire != "/credentials/"+test.wire+"/wrapped-keys" {
+			t.Errorf("%q: %d wire %q, want %q", test.value, flagged.Code, flaggedWire, test.wire)
+		}
+	}
+}
+
+// A long-response path matches the escaped outbound path, where a flagged /
+// is not a separator.
+func TestLongResponsePathIgnoresFlaggedSlash(t *testing.T) {
+	var used []string
+	pick := func(name string) *http.Transport {
+		return &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+			used = append(used, name)
+			return nil, errors.New("no dial")
+		}}
+	}
+	rt := roundTripper{regular: pick("regular"), long: pick("long"), longPaths: []string{"/creds/exports/*"}}
+	for _, test := range []struct{ path, raw, want string }{
+		{"/creds/exports/x/keys", "", "long"},
+		{"/creds/exports/x/keys", "/creds/exports/x/keys", "long"},
+		{"/creds/exports/x/keys", "/creds/exports%2Fx/keys", "regular"},
+	} {
+		used = nil
+		req := httptest.NewRequest("GET", "http://upstream.example/", nil)
+		req.URL.Path, req.URL.RawPath = test.path, test.raw
+		rt.RoundTrip(req)
+		if len(used) != 1 || used[0] != test.want {
+			t.Errorf("%q %q used %v, want %s", test.path, test.raw, used, test.want)
+		}
+	}
+}
+
+const securedContract = `openapi: 3.1.0
+paths:
+  /items:
+    get: {operationId: items, security: [{bearer: []}], responses: {'200': {description: OK}}}
+  /items/{id}:
+    get:
+      operationId: item
+      security: [{bearer: []}]
+      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+      responses: {'200': {description: OK}}
+  /a/{x}/b/{y}:
+    get:
+      operationId: two
+      security: [{bearer: []}]
+      parameters:
+        - {name: x, in: path, required: true, schema: {type: string}, x-darban-allow-encoded-slash: true}
+        - {name: y, in: path, required: true, schema: {type: string}}
+      responses: {'200': {description: OK}}
+  /a/x/admin/b:
+    get: {operationId: admin, x-darban-visibility: internal, security: [{bearer: []}], responses: {'200': {description: OK}}}
+  /creds/{id}/keys:
+    get:
+      operationId: keys
+      security: [{bearer: []}]
+      parameters: [{name: id, in: path, required: true, schema: {type: string}, x-darban-allow-encoded-slash: true}]
+      responses: {'200': {description: OK}}
+    options:
+      operationId: keysOptions
+      security: [{bearer: []}]
+      parameters: [{name: id, in: path, required: true, schema: {type: string}}]
+      responses: {'200': {description: OK}}
+  /aliased/{id}:
+    get:
+      operationId: aliased
+      security: [{bearer: []}]
+      x-darban-aliases: [{path: '/old/{id}'}]
+      parameters: [{name: id, in: path, required: true, schema: {type: string}, x-darban-allow-encoded-slash: true}]
+      responses: {'200': {description: OK}}
+  /hidden/{id}:
+    get:
+      operationId: hidden
+      x-darban-visibility: internal
+      security: [{bearer: []}]
+      parameters: [{name: id, in: path, required: true, schema: {type: string}, x-darban-allow-encoded-slash: true}]
+      responses: {'200': {description: OK}}
+  /unselected/{id}:
+    get:
+      operationId: unselected
+      security: [{bearer: []}]
+      parameters: [{name: id, in: path, required: true, schema: {type: string}, x-darban-allow-encoded-slash: true}]
+      responses: {'200': {description: OK}}
+components:
+  securitySchemes:
+    bearer: {type: http, scheme: bearer}
+`
+
+const securedRewrites = `[{from: {method: GET, path: '/shop/rewritten/{id}'}, to: {serviceName: shop, path: '/aliased/{id}'}, visibility: public}]`
+
+type securedRig struct {
+	*skipHarness
+	authz    []string
+	upstream []string
+}
+
+func newSecuredRig(t *testing.T, backendCORS bool) *securedRig {
+	r := &securedRig{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		r.upstream = append(r.upstream, req.Method+" "+req.RequestURI)
+		w.WriteHeader(http.StatusTeapot)
+	}))
+	authz := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		r.authz = append(r.authz, req.Header.Get("X-Original-Method")+" "+req.Header.Get("X-Original-URI"))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(upstream.Close)
+	t.Cleanup(authz.Close)
+	var selection []operationSelection
+	for _, op := range []struct{ method, path string }{{"get", "/items"}, {"get", "/items/{id}"}, {"get", "/a/{x}/b/{y}"}, {"get", "/a/x/admin/b"},
+		{"get", "/creds/{id}/keys"}, {"options", "/creds/{id}/keys"}, {"get", "/aliased/{id}"}, {"get", "/hidden/{id}"}} {
+		selection = append(selection, operationSelection{Method: op.method, Path: op.path})
+	}
+	bindings := upstreamBindings{
+		Hostname: "api.example.net", Authz: authz.URL, BrowserOrigins: []string{"https://app.example.net"},
+		Authorization: authorizationConfig{Path: "/authz"},
+		Services:      map[string]serviceBinding{"shop": {Prefix: "/shop", Origin: upstream.URL, BackendCORS: backendCORS, Operations: selection}},
+	}
+	r.skipHarness = newSkipHarness(t, bindings)
+	r.apply(registration{serviceName: "shop", openAPI: securedContract, rewrites: securedRewrites})
+	if status := r.status()["shop"]; status.Rejected {
+		t.Fatalf("contract rejected: %+v", status.LastRejection)
+	}
+	return r
+}
+
+func (r *securedRig) do(method, target string, headers map[string]string) *httptest.ResponseRecorder {
+	r.authz, r.upstream = nil, nil
+	req := httptest.NewRequest(method, target, nil)
+	req.Host = "api.example.net"
+	req.Header.Set("Authorization", "Bearer caller")
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
+	res := httptest.NewRecorder()
+	r.g.serve(r.active.Load(), res, req)
+	return res
+}
+
+func TestEncodedSlashAuthorizedAndForwardedAsTheSameOperation(t *testing.T) {
+	r := newSecuredRig(t, false)
+	for _, test := range []struct{ target, sent string }{
+		// A parameter whose value is *, last or not, is a value.
+		{"/shop/items/*", "GET /items/%2A"},
+		{"/shop/items/%2A", "GET /items/%2A"},
+		{"/shop/a/x%2Fy/b/*", "GET /a/x%2Fy/b/%2A"},
+		{"/shop/a/x%2Fy/b/%2A", "GET /a/x%2Fy/b/%2A"},
+		{"/shop/a/x%2Fadmin/b/z", "GET /a/x%2Fadmin/b/z"},
+		{"/shop/a/x%2F..;/b/z", "GET /a/x%2F..;/b/z"},
+		{"/shop/a/x%2Fy/b/a%3Bb", "GET /a/x%2Fy/b/a;b"},
+	} {
+		res := r.do("GET", test.target, nil)
+		if res.Code != http.StatusTeapot || len(r.upstream) != 1 || r.upstream[0] != test.sent || len(r.authz) != 1 || r.authz[0] != "GET "+test.target {
+			t.Errorf("GET %s = %d upstream %q authz %q, want %q authorized once", test.target, res.Code, r.upstream, r.authz, test.sent)
+		}
+	}
+	// An encoded slash in the unflagged parameter, or in a path that would
+	// reach an internal operation, never gets through.
+	for _, target := range []string{"/shop/a/x/b%2Fy", "/shop/a/x/admin%2Fb", "/shop/items/a%2Fb"} {
+		if res := r.do("GET", target, nil); res.Code != http.StatusNotFound || len(r.upstream) != 0 || len(r.authz) != 0 {
+			t.Errorf("GET %s = %d upstream %q authz %q", target, res.Code, r.upstream, r.authz)
+		}
+	}
+}
+
+func TestEncodedSlashRefusedForAliasesRewritesInternalAndUnselected(t *testing.T) {
+	r := newSecuredRig(t, false)
+	for _, target := range []string{
+		"/shop/old/a%2Fb",         // alias of a flagged operation
+		"/shop/rewritten/a%2Fb",   // rewrite to a flagged operation
+		"/shop/hidden/a%2Fb",      // internal
+		"/shop/unselected/a%2Fb",  // unselected
+		"/shop/creds/a%2Fb/keys/", // trailing slash, OPTIONS-only parameter rules do not apply to GET
+	} {
+		want := http.StatusNotFound
+		if strings.HasPrefix(target, "/shop/creds") {
+			want = http.StatusTeapot
+		}
+		if res := r.do("GET", target, nil); res.Code != want || (want == http.StatusNotFound && (len(r.upstream) != 0 || len(r.authz) != 0)) {
+			t.Errorf("GET %s = %d upstream %q authz %q, want %d", target, res.Code, r.upstream, r.authz, want)
+		}
+	}
+	// Without an encoded slash the alias and the rewrite still work.
+	for _, target := range []string{"/shop/old/ab", "/shop/rewritten/ab"} {
+		if res := r.do("GET", target, nil); res.Code != http.StatusTeapot || len(r.upstream) != 1 || r.upstream[0] != "GET /aliased/ab" {
+			t.Errorf("GET %s = %d %q", target, res.Code, r.upstream)
+		}
+	}
+}
+
+// On a backendCORS service a protected OPTIONS operation answers a preflight
+// itself. An encoded slash its parameter does not allow must not make it look
+// absent, which would send the preflight to the backend without authorization.
+func TestEncodedSlashPreflightOnBackendCORSWithProtectedOptions(t *testing.T) {
+	r := newSecuredRig(t, true)
+	headers := map[string]string{"Origin": "https://app.example.net", "Access-Control-Request-Method": "GET"}
+	if res := r.do("OPTIONS", "/shop/creds/a%2Fb/keys", headers); res.Code != http.StatusNotFound || len(r.upstream) != 0 || len(r.authz) != 0 {
+		t.Errorf("preflight = %d upstream %q authz %q", res.Code, r.upstream, r.authz)
+	}
+	// Without an encoded slash the same preflight is the OPTIONS operation's.
+	if res := r.do("OPTIONS", "/shop/creds/ab/keys", headers); res.Code != http.StatusTeapot || len(r.authz) != 1 {
+		t.Errorf("plain preflight = %d upstream %q authz %q", res.Code, r.upstream, r.authz)
+	}
+	// The flagged GET itself is fine.
+	if res := r.do("GET", "/shop/creds/a%2Fb/keys", nil); res.Code != http.StatusTeapot || r.upstream[0] != "GET /creds/a%2Fb/keys" {
+		t.Errorf("GET = %d %q", res.Code, r.upstream)
 	}
 }

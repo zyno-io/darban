@@ -270,26 +270,30 @@ func (t routeTable) matchRequest(method, raw, decoded, hostPrefix string) routeM
 		segments[i] = value
 	}
 	entry := t.lookup(method, segments)
-	switch {
-	case entry == nil:
+	if entry == nil {
 		return routeMatch{}
+	}
+	if encoded {
+		// Every encoded / must be inside a single-segment parameter the
+		// operation marks. Any other match, and an alias, an internal or an
+		// unselected operation, is refused. The refusal is invalid, not empty,
+		// so that a preflight does not take it for "no OPTIONS operation here"
+		// and go on to the backend.
+		refused := entry.kind != entryRoute || entry.route.alias != nil
+		for i, segment := range rawSegments {
+			if !refused && hasEncodedSlash(segment) && (i >= len(entry.params) || !entry.route.encodedSlash[entry.params[i]]) {
+				refused = true
+			}
+		}
+		if refused {
+			return routeMatch{key: entry.key, invalid: true}
+		}
+	}
+	switch {
 	case entry.kind == entryPassthrough:
 		return routeMatch{key: entry.key, passthrough: true}
 	case entry.kind == entryDenied:
 		return routeMatch{key: entry.key, denied: true}
-	}
-	if encoded {
-		// Every encoded / must be inside a single-segment parameter the
-		// operation marks. Any other match, and an alias, is refused as if the
-		// path were not canonical.
-		if entry.route.alias != nil {
-			return routeMatch{}
-		}
-		for i, segment := range rawSegments {
-			if hasEncodedSlash(segment) && (i >= len(entry.params) || !entry.route.encodedSlash[entry.params[i]]) {
-				return routeMatch{}
-			}
-		}
 	}
 	match := routeMatch{key: entry.key, route: entry.route}
 	for i, name := range entry.params {
@@ -349,9 +353,9 @@ func upstreamPath(template string, params map[string]string) string {
 }
 
 // upstreamRawPath is upstreamPath's escaped form for a route with parameters
-// that allow an encoded /: each such value is escaped except for unreserved
-// characters, so / is sent as %2F (and + as %2B, = as %3D), and every other
-// segment as Go's url.URL escapes it. It returns "" for a route without such
+// that allow an encoded /: every segment is escaped as Go's url.URL escapes
+// it, so the bytes are those of any other request, except that a / inside a
+// flagged value is sent as %2F. It returns "" for a route without such
 // a parameter, which the proxy sends with Go's default escaping.
 func upstreamRawPath(template string, params map[string]string, encodedSlash map[string]bool) string {
 	if len(encodedSlash) == 0 {
@@ -363,13 +367,13 @@ func upstreamRawPath(template string, params map[string]string, encodedSlash map
 		if name := strings.Trim(segment, "{}"); parameterSegment(segment) {
 			if value, ok := params[name]; ok {
 				if encodedSlash[name] {
-					segments[i], flagged = escapeStrict(value), true
+					segments[i], flagged = escapeSlash(value), true
 					continue
 				}
 				segment = value
 			}
 		}
-		segments[i] = (&url.URL{Path: segment}).EscapedPath()
+		segments[i] = escapeSegment(segment)
 	}
 	if !flagged {
 		return ""
@@ -377,19 +381,14 @@ func upstreamRawPath(template string, params map[string]string, encodedSlash map
 	return strings.Join(segments, "/")
 }
 
-// escapeStrict percent-encodes every byte but an unreserved character.
-func escapeStrict(value string) string {
-	const hex = "0123456789ABCDEF"
-	var b strings.Builder
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '.' || c == '_' || c == '~' {
-			b.WriteByte(c)
-		} else {
-			b.WriteByte('%')
-			b.WriteByte(hex[c>>4])
-			b.WriteByte(hex[c&15])
-		}
-	}
-	return b.String()
+// escapeSlash escapes a value as one path segment the way Go does, and its /
+// as %2F.
+func escapeSlash(value string) string {
+	return strings.ReplaceAll(escapeSegment(value), "/", "%2F")
+}
+
+// escapeSegment escapes a value as one segment of a longer path, as Go's
+// url.URL does (a lone * would be left as it is).
+func escapeSegment(value string) string {
+	return (&url.URL{Path: "/" + value}).EscapedPath()[1:]
 }

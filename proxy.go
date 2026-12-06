@@ -219,7 +219,12 @@ type roundTripper struct {
 }
 
 func (t roundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
-	if t.long != nil && matchesServicePaths(t.longPaths, path.Clean(r.URL.Path)) {
+	// A flagged parameter's / is not a separator: match the escaped form then.
+	outbound := r.URL.Path
+	if r.URL.RawPath != "" {
+		outbound = r.URL.EscapedPath()
+	}
+	if t.long != nil && matchesServicePaths(t.longPaths, path.Clean(outbound)) {
 		return t.long.RoundTrip(r)
 	}
 	return t.regular.RoundTrip(r)
