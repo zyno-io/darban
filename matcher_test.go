@@ -665,3 +665,23 @@ func TestPassthroughPatternNeverSkipsASelectedOperationsAuthorization(t *testing
 		}
 	}
 }
+
+// A parameter whose value is * is an ordinary value, not an extra route's
+// wildcard: it must reach the upstream as itself.
+func TestStarParameterValueIsNotAWildcard(t *testing.T) {
+	if got := upstreamPath("/items/{id}", map[string]string{"id": "*"}); got != "/items/*" {
+		t.Errorf("upstreamPath = %q", got)
+	}
+	if got := upstreamPath("/files/*", map[string]string{"*": "a/b"}); got != "/files/a/b" {
+		t.Errorf("wildcard = %q", got)
+	}
+	if got := upstreamPath("/files/*", map[string]string{"*": ""}); got != "/files" {
+		t.Errorf("empty wildcard = %q", got)
+	}
+	h := newTemplateHarness(t, shopBindings(), anonymousOperation("get", "/api/items", "list"), anonymousOperation("get", "/api/items/{id}", "get"))
+	for _, target := range []string{"/shop/items/*", "/shop/items/%2A"} {
+		if code, upstream := h.do("GET", target); code != http.StatusTeapot || upstream != "GET /api/items/%2A" {
+			t.Errorf("GET %s = %d %q", target, code, upstream)
+		}
+	}
+}

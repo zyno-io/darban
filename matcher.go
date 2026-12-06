@@ -330,12 +330,16 @@ func upstreamPath(template string, params map[string]string) string {
 		return template
 	}
 	segments := strings.Split(template, "/")
+	// The wildcard is the template's trailing *, decided before any value is
+	// filled in: a parameter whose value is * is an ordinary value.
+	last := len(segments) - 1
+	wildcard := segments[last] == "*"
 	for i, segment := range segments {
 		if value, ok := params[strings.Trim(segment, "{}")]; ok && parameterSegment(segment) {
 			segments[i] = value
 		}
 	}
-	if last := len(segments) - 1; segments[last] == "*" {
+	if wildcard {
 		segments[last] = params["*"]
 		if segments[last] == "" {
 			segments = segments[:last]
