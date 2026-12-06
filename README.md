@@ -537,7 +537,7 @@ The default does not change, and the opt-in is narrow:
   see a `/` and may route the request elsewhere. Do not flag a parameter on
   such a backend. `longResponsePaths` are matched on the escaped path, so a
   flagged `/` is not a separator there.
-- A CORS preflight for the operation answers as it does without `%2F`.
+- A CORS preflight with `%2F` gets the same answer as one without it, except on a `backendCORS` service whose own `OPTIONS` operation doesn't flag the parameter: that preflight returns 404.
 
 The marker must be a boolean, on an `in: path` parameter that names a whole
 `{name}` segment of the operation's path (so never a wildcard); otherwise the
