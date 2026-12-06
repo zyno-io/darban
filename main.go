@@ -34,6 +34,9 @@ type operationKey struct {
 
 type registeredRoute struct {
 	key operationKey
+	// encodedSlash names the path parameters that accept an encoded /
+	// (x-darban-allow-encoded-slash). Only an operation's own route has any.
+	encodedSlash map[string]bool
 	// service is the service whose upstream serves the route: the owner, or
 	// a rewrite's target. path is the upstream path template.
 	service string
@@ -309,7 +312,14 @@ func (g *gateway) build(compiled candidate) *snapshot {
 		active.passthrough[key] = true
 	}
 	register := func(route compiledOperation) registeredRoute {
-		return registeredRoute{key: route.key, service: route.service, path: route.path, protected: route.protected, alias: route.alias}
+		registered := registeredRoute{key: route.key, service: route.service, path: route.path, protected: route.protected, alias: route.alias}
+		if route.alias == nil && len(route.encodedSlash) > 0 {
+			registered.encodedSlash = make(map[string]bool, len(route.encodedSlash))
+			for _, name := range route.encodedSlash {
+				registered.encodedSlash[name] = true
+			}
+		}
+		return registered
 	}
 	for _, route := range compiled.routes {
 		active.routes[route.key] = register(route)
@@ -396,7 +406,11 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 	state.setService(active.owners[prefix])
 	// Backends resolve dot segments, empty segments and encoded separators
 	// their own way, so only a path with one meaning is matched.
-	if !canonicalPath(path, r.URL.Path) {
+	// A path with an encoded / is accepted only by the matcher, for a routed
+	// operation whose parameter allows it. Until then it is refused as it
+	// always was: here when the service has no contract, and below when no
+	// operation takes it.
+	if encoded := hasEncodedSlash(path); encoded && active.unserved[prefix] || !encoded && !canonicalPath(path, r.URL.Path) {
 		reject(w, r, http.StatusNotFound, outcomeNoRoute)
 		return
 	}
@@ -470,15 +484,28 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 		upstreamMethod = http.MethodGet
 	}
 	target := upstreamPath(registered.path, match.params)
-	if strings.HasSuffix(r.URL.Path, "/") && !strings.HasSuffix(target, "/") {
-		// The matcher allows one trailing slash, and the backend still sees
-		// it, as it did on the direct routes.
+	rawTarget := upstreamRawPath(registered.path, match.params, registered.encodedSlash)
+	// The matcher allows one trailing slash, and the backend still sees it, as
+	// it did on the direct routes. With an encoded-slash parameter the raw
+	// forms decide: a decoded value can end in a / of its own.
+	if rawTarget != "" {
+		if strings.HasSuffix(path, "/") && !strings.HasSuffix(rawTarget, "/") {
+			target, rawTarget = target+"/", rawTarget+"/"
+		}
+		// Fail closed: Go sends RawPath only while it is a valid encoding of
+		// Path, and otherwise re-escapes Path, which would send a flagged /
+		// literally.
+		if (&url.URL{Path: target, RawPath: rawTarget}).EscapedPath() != rawTarget {
+			reject(w, r, http.StatusNotFound, outcomeNoRoute)
+			return
+		}
+	} else if strings.HasSuffix(r.URL.Path, "/") && !strings.HasSuffix(target, "/") {
 		target += "/"
 	}
 	// Anonymous operations and backendAuth services leave authorization to
 	// the backend, with the caller's Authorization.
 	backendAuthorization := !registered.protected || proxy.binding.BackendAuth || backendPreflight
-	g.serveService(w, r, proxy, target, backendAuthorization, preflight, method, upstreamMethod, rootSegment)
+	g.serveService(w, r, proxy, target, rawTarget, backendAuthorization, preflight, method, upstreamMethod, rootSegment)
 }
 
 // serviceForPrefix returns the bound service with a prefix, for a prefix that

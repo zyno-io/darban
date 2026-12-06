@@ -492,6 +492,58 @@ Only a canonical path matches. Darban returns `404` for a path with an empty,
 and for a request whose first path segment is encoded. A parameter that
 decodes to `.`, `..`, or a value with `/` or `\` returns `404`.
 
+### Encoded slashes in a parameter
+
+Some identifiers contain `/` (standard base64, for one), so a client sends
+them as `%2F`. A parameter opts in with `x-darban-allow-encoded-slash: true`
+on its parameter object, in the operation's `parameters` or the path item's
+(inline, or by a reference to `components.parameters`):
+
+```yaml
+paths:
+  /credentials/{credentialId}/wrapped-keys:
+    get:
+      parameters:
+        - name: credentialId
+          in: path
+          required: true
+          schema: {type: string}
+          x-darban-allow-encoded-slash: true
+```
+
+The default does not change, and the opt-in is narrow:
+
+- Only that parameter, on that operation, takes `%2F` (or `%2f`). The request
+  must match a routed operation, and every `%2F` must be inside a flagged
+  parameter's single segment. An encoded `/` in a literal segment, an
+  unflagged parameter, an extra route's `*` or any other parameter returns
+  `404`, as do aliases, rewrites, `internal` and unselected operations.
+- Matching still splits the raw path on `/`, so `%2F` never changes which
+  route matches.
+- The decoded value may contain `/`, including a leading, trailing or
+  consecutive one. A value with a `.` or `..` between slashes (`a%2F..%2Fb`)
+  returns `404`, as do `\`, `%5C`, a raw `//` and a dot segment anywhere else
+  in the path.
+- The backend gets the value still encoded: the path is escaped as for any
+  other request, except that a `/` inside the value is sent as `%2F`, so
+  `dhMm+x/c=` is sent as `dhMm+x%2Fc=` (Go's `URL.RawPath`). A value without
+  a `/` is sent byte for byte as it would be without the opt-in.
+  `X-Original-URI` and the access log keep the caller's spelling. If Darban
+  cannot build a path whose escaped form keeps the `%2F`, it returns `404`
+  rather than send a literal `/`.
+- The backend must route on the raw path and decode parameters only after
+  matching. Express, find-my-way (Fastify) and Go 1.22+ `ServeMux` do; nginx
+  `location` matching and a `ServeMux` before Go 1.22 decode first, so they
+  see a `/` and may route the request elsewhere. Do not flag a parameter on
+  such a backend. `longResponsePaths` are matched on the escaped path, so a
+  flagged `/` is not a separator there.
+- A CORS preflight with `%2F` gets the same answer as one without it, except on a `backendCORS` service whose own `OPTIONS` operation doesn't flag the parameter: that preflight returns 404.
+
+The marker must be a boolean, on an `in: path` parameter that names a whole
+`{name}` segment of the operation's path (so never a wildcard); otherwise the
+contract is rejected. Like the other `x-darban-*` extensions on an operation,
+it is not published in the combined OpenAPI.
+
 ## Operation visibility
 
 Set `x-darban-visibility` on the OpenAPI operation, such as `paths./example.get`.

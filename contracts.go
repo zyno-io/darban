@@ -542,12 +542,13 @@ func (l *openAPILicense) url() string {
 type operationVisibility string
 
 const (
-	visibilityPublic    operationVisibility = "public"
-	visibilityUnlisted  operationVisibility = "unlisted"
-	visibilityInternal  operationVisibility = "internal"
-	visibilityExtension                     = "x-darban-visibility"
-	policyExtension                         = "x-darban-policy"
-	firstTagOnly                            = "firstOnly"
+	visibilityPublic      operationVisibility = "public"
+	visibilityUnlisted    operationVisibility = "unlisted"
+	visibilityInternal    operationVisibility = "internal"
+	visibilityExtension                       = "x-darban-visibility"
+	policyExtension                           = "x-darban-policy"
+	encodedSlashExtension                     = "x-darban-allow-encoded-slash"
+	firstTagOnly                              = "firstOnly"
 )
 
 func (v operationVisibility) valid() bool {
@@ -709,6 +710,8 @@ type sourceOperation struct {
 	source       *sourceDoc
 	// alias is set when the operation is published at an alias.
 	alias *routeAlias
+	// encodedSlash lists the path parameters marked x-darban-allow-encoded-slash.
+	encodedSlash []string
 }
 
 type compiledOperation struct {
@@ -720,6 +723,8 @@ type compiledOperation struct {
 	protected bool
 	// alias is set for a route that is an alias.
 	alias *routeAlias
+	// encodedSlash lists the path parameters that accept an encoded /.
+	encodedSlash []string
 }
 
 // serviceCounts is what the assembled snapshot does with one service's
@@ -986,6 +991,10 @@ func importValue(value any, names bool, service string, source sourceDoc, out ma
 				continue
 			}
 			switch key {
+			case encodedSlashExtension:
+				// A routing directive on a parameter, like the operation-level
+				// extensions, never published.
+				continue
 			case visibilityExtension:
 				// The marker decides publication; it is never published. A hidden
 				// property is dropped before it is imported, so a hidden marker
@@ -1598,6 +1607,46 @@ func parseOpenAPI(openAPI string) (sourceDoc, error) {
 // passthrough those the binding's operations leave unselected, so a selected
 // template cannot capture their paths.
 //
+// readEncodedSlash returns the sorted names of the path parameters an
+// operation marks with x-darban-allow-encoded-slash: true, in its own or its
+// path item's parameters (inline or by a reference to components). The marker
+// must be a boolean, on an in: path parameter that names a whole {name}
+// segment of the operation's path, so never a wildcard.
+func readEncodedSlash(path string, source sourceDoc, lists ...any) ([]string, error) {
+	var names []string
+	for _, list := range lists {
+		parameters, _ := list.([]any)
+		for _, value := range parameters {
+			parameter, _ := value.(map[string]any)
+			if ref, ok := parameter["$ref"].(string); ok {
+				if name, found := strings.CutPrefix(ref, "#/components/parameters/"); found {
+					parameter, _ = source.Components["parameters"][name].(map[string]any)
+				}
+			}
+			marker, marked := parameter[encodedSlashExtension]
+			if !marked {
+				continue
+			}
+			allowed, ok := marker.(bool)
+			if !ok {
+				return nil, fmt.Errorf("%s must be a boolean", encodedSlashExtension)
+			}
+			if location, _ := parameter["in"].(string); location != "path" {
+				return nil, fmt.Errorf("%s is allowed only on a path parameter", encodedSlashExtension)
+			}
+			name, _ := parameter["name"].(string)
+			if !slices.Contains(templateParameters(path), name) {
+				return nil, fmt.Errorf("%s on parameter %q: the path has no {%s} segment (a wildcard cannot take it)", encodedSlashExtension, name, name)
+			}
+			if allowed && !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+	}
+	slices.Sort(names)
+	return names, nil
+}
+
 // aliases collects each operation's x-darban-aliases, under the prefix.
 func readOperations(service string, source sourceDoc, binding serviceBinding, fallback operationVisibility, bindings upstreamBindings, native map[operationKey]sourceOperation, aliases map[operationKey]aliasTarget, denied, passthrough *[]operationKey) error {
 	selected := make(map[operationKey]bool, len(binding.Operations))
@@ -1729,7 +1778,12 @@ func readOperations(service string, source sourceDoc, binding serviceBinding, fa
 				}
 				contract["parameters"] = parameters
 			}
+			encodedSlash, err := readEncodedSlash(path, source, item["parameters"], op["parameters"])
+			if err != nil {
+				return fmt.Errorf("%s %s: %w", key, path, err)
+			}
 			native[publicKey] = sourceOperation{
+				encodedSlash: encodedSlash,
 				service:      service,
 				path:         path,
 				protected:    protected,
@@ -1936,7 +1990,7 @@ func compileService(reg registration, binding serviceBinding, bindings upstreamB
 			public = extra.From
 			rewritten[operationKey{extra.Method, public}] = true
 		}
-		unit.extras = append(unit.extras, compiledOperation{operationKey{extra.Method, public}, reg.serviceName, base, extra.Auth == extraAuthGateway, nil})
+		unit.extras = append(unit.extras, compiledOperation{operationKey{extra.Method, public}, reg.serviceName, base, extra.Auth == extraAuthGateway, nil, nil})
 	}
 	for _, rule := range rules {
 		from := operationKey{rule.From.Method, rule.From.Path}
@@ -2693,7 +2747,11 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 		if key.path == bindings.OpenAPI.YAMLPath || key.path == bindings.OpenAPI.JSONPath {
 			return out, &assemblyError{source.service, fmt.Errorf("OpenAPI endpoint conflicts with route %s %s", key.method, key.path)}
 		}
-		out.routes = append(out.routes, compiledOperation{key, source.service, source.path, source.protected, source.alias})
+		var encodedSlash []string
+		if source.alias == nil {
+			encodedSlash = source.encodedSlash
+		}
+		out.routes = append(out.routes, compiledOperation{key, source.service, source.path, source.protected, source.alias, encodedSlash})
 		count(keyOwners[key], func(c *serviceCounts) { c.routes++ })
 		operationComponents := components
 		if source.visibility == visibilityUnlisted {
@@ -2806,6 +2864,9 @@ func assembleUnits(units map[string]*serviceUnit, bindings upstreamBindings, pre
 		fmt.Fprintf(hash, "%s %s => %s %s %v\n", route.key.method, route.key.path, route.service, route.path, route.protected)
 		// What an alias's responses announce is not in the document when it is
 		// unlisted, so it is part of the revision here.
+		if len(route.encodedSlash) > 0 && route.alias == nil {
+			fmt.Fprintf(hash, "encoded-slash %s %s %v\n", route.key.method, route.key.path, route.encodedSlash)
+		}
 		if alias := route.alias; alias != nil {
 			fmt.Fprintf(hash, "alias %s %s => %s deprecated=%v sunset=%s\n", alias.key.method, alias.key.path, alias.successor, alias.deprecated, alias.sunset.Format(time.RFC3339))
 		}

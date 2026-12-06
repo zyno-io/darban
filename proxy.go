@@ -131,6 +131,41 @@ func canonicalPath(raw, decoded string) bool {
 	return decoded == cleaned || decoded == cleaned+"/"
 }
 
+// hasEncodedSlash reports whether a raw path contains %2F or %2f.
+func hasEncodedSlash(raw string) bool {
+	return strings.Contains(strings.ToLower(raw), "%2f")
+}
+
+// canonicalEncodedPath is canonicalPath for a raw path that contains an
+// encoded /, which only a parameter marked x-darban-allow-encoded-slash may
+// carry (the matcher checks where). It rejects what canonicalPath rejects
+// except that encoded /, and also any . or .. between the slashes of a
+// segment's decoded value. The path.Clean check runs on the path with each
+// encoded / in a segment replaced by an ordinary character, so a decoded //
+// inside a parameter value is not mistaken for an empty segment; the rest of
+// the path is checked exactly as before.
+func canonicalEncodedPath(raw string) bool {
+	if strings.Contains(raw, "//") || strings.Contains(raw, `\`) || strings.Contains(strings.ToLower(raw), "%5c") {
+		return false
+	}
+	segments := strings.Split(raw, "/")
+	for i, segment := range segments {
+		value, err := url.PathUnescape(segment)
+		if err != nil {
+			return false
+		}
+		for _, piece := range strings.Split(value, "/") {
+			if piece == "." || piece == ".." {
+				return false
+			}
+		}
+		segments[i] = strings.ReplaceAll(value, "/", "x")
+	}
+	decoded := strings.Join(segments, "/")
+	cleaned := path.Clean(decoded)
+	return decoded == cleaned || decoded == cleaned+"/"
+}
+
 func routePrefix(rawPath string) string {
 	if !strings.HasPrefix(rawPath, "/") {
 		return ""
@@ -184,7 +219,12 @@ type roundTripper struct {
 }
 
 func (t roundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
-	if t.long != nil && matchesServicePaths(t.longPaths, path.Clean(r.URL.Path)) {
+	// A flagged parameter's / is not a separator: match the escaped form then.
+	outbound := r.URL.Path
+	if r.URL.RawPath != "" {
+		outbound = r.URL.EscapedPath()
+	}
+	if t.long != nil && matchesServicePaths(t.longPaths, path.Clean(outbound)) {
 		return t.long.RoundTrip(r)
 	}
 	return t.regular.RoundTrip(r)
@@ -218,9 +258,11 @@ type serviceRequest struct {
 	alternateHost        bool
 	clientIP             string
 	// method, when set, replaces the method sent upstream. path is the
-	// decoded upstream path.
-	method string
-	path   string
+	// decoded upstream path, and rawPath, when set, its escaped form, which
+	// keeps an encoded / of a parameter marked x-darban-allow-encoded-slash.
+	method  string
+	path    string
+	rawPath string
 	// rootSegment is the root service's segment a request on the canonical
 	// hostname was for, which scopes cookies that name no path.
 	rootSegment string
@@ -258,8 +300,10 @@ func (g *gateway) reverseProxy(binding serviceBinding, target *url.URL, transpor
 				r.Out.Host = binding.UpstreamHost
 			}
 			// Send the decoded path that was matched, re-encoded by Go's url.URL
-			// path escaping, rather than the caller's spelling of it.
-			r.Out.URL.Path, r.Out.URL.RawPath = state.path, ""
+			// path escaping, rather than the caller's spelling of it. A path
+			// with an encoded-slash parameter carries its own escaped form, so
+			// that / stays %2F.
+			r.Out.URL.Path, r.Out.URL.RawPath = state.path, state.rawPath
 			r.Out.URL.RawQuery = r.In.URL.RawQuery
 			stripForwardedIdentity(r.Out.Header, bindings.Authorization)
 			for _, header := range requestHeaders {
@@ -312,7 +356,7 @@ func (g *gateway) reverseProxy(binding serviceBinding, target *url.URL, transpor
 // leaves authorization to the backend, which then gets the caller's
 // Authorization; otherwise the gateway authorizes and the backend gets the
 // identity. upstreamMethod, when set, replaces the method sent upstream.
-func (g *gateway) serveService(w http.ResponseWriter, r *http.Request, proxy *serviceProxy, upstreamPath string,
+func (g *gateway) serveService(w http.ResponseWriter, r *http.Request, proxy *serviceProxy, upstreamPath, upstreamRawPath string,
 	backendAuthorization, preflight bool, method, upstreamMethod, rootSegment string) {
 	binding := proxy.binding
 	originAllowed := false
@@ -343,7 +387,7 @@ func (g *gateway) serveService(w http.ResponseWriter, r *http.Request, proxy *se
 	state := serviceRequest{
 		identity: caller, backendAuthorization: backendAuthorization, originAllowed: originAllowed,
 		alternateHost: r.Host != g.bindings.Hostname, clientIP: g.bindings.ClientIP.clientIP(r),
-		method: upstreamMethod, path: upstreamPath, rootSegment: rootSegment,
+		method: upstreamMethod, path: upstreamPath, rawPath: upstreamRawPath, rootSegment: rootSegment,
 	}
 	observationOf(r).setOutcome(outcomeUpstream)
 	upstream.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), serviceRequestKey{}, state)))

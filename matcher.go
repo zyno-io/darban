@@ -243,7 +243,7 @@ type routeMatch struct {
 	route  *registeredRoute
 	params map[string]string
 	// invalid marks a routed match whose parameter decodes to ., .., or a
-	// value with / or \.
+	// value with \, or with / unless the parameter allows an encoded /.
 	invalid bool
 }
 
@@ -251,7 +251,10 @@ type routeMatch struct {
 // decoded, or an alternate host's path below its prefix. Only a canonical path
 // (see canonicalPath) matches an operation.
 func (t routeTable) matchRequest(method, raw, decoded, hostPrefix string) routeMatch {
-	if !canonicalPath(raw, decoded) {
+	// A path with an encoded / is canonical only in its own sense, and then
+	// only a routed operation's flagged parameter may take it (below).
+	encoded := hasEncodedSlash(raw)
+	if encoded && !canonicalEncodedPath(raw) || !encoded && !canonicalPath(raw, decoded) {
 		return routeMatch{}
 	}
 	if hostPrefix != "" {
@@ -267,9 +270,26 @@ func (t routeTable) matchRequest(method, raw, decoded, hostPrefix string) routeM
 		segments[i] = value
 	}
 	entry := t.lookup(method, segments)
-	switch {
-	case entry == nil:
+	if entry == nil {
 		return routeMatch{}
+	}
+	if encoded {
+		// Every encoded / must be inside a single-segment parameter the
+		// operation marks. Any other match, and an alias, an internal or an
+		// unselected operation, is refused. The refusal is invalid, not empty,
+		// so that a preflight does not take it for "no OPTIONS operation here"
+		// and go on to the backend.
+		refused := entry.kind != entryRoute || entry.route.alias != nil
+		for i, segment := range rawSegments {
+			if !refused && hasEncodedSlash(segment) && (i >= len(entry.params) || !entry.route.encodedSlash[entry.params[i]]) {
+				refused = true
+			}
+		}
+		if refused {
+			return routeMatch{key: entry.key, invalid: true}
+		}
+	}
+	switch {
 	case entry.kind == entryPassthrough:
 		return routeMatch{key: entry.key, passthrough: true}
 	case entry.kind == entryDenied:
@@ -292,7 +312,10 @@ func (t routeTable) matchRequest(method, raw, decoded, hostPrefix string) routeM
 			continue
 		}
 		value := segments[i]
-		if value == "." || value == ".." || strings.ContainsAny(value, `/\`) {
+		if value == "." || value == ".." || strings.Contains(value, `\`) ||
+			strings.Contains(value, "/") && (!entry.route.encodedSlash[name] || slices.ContainsFunc(strings.Split(value, "/"), func(piece string) bool {
+				return piece == "." || piece == ".."
+			})) {
 			return routeMatch{key: entry.key, route: entry.route, invalid: true}
 		}
 		if match.params == nil {
@@ -311,16 +334,61 @@ func upstreamPath(template string, params map[string]string) string {
 		return template
 	}
 	segments := strings.Split(template, "/")
+	// The wildcard is the template's trailing *, decided before any value is
+	// filled in: a parameter whose value is * is an ordinary value.
+	last := len(segments) - 1
+	wildcard := segments[last] == "*"
 	for i, segment := range segments {
 		if value, ok := params[strings.Trim(segment, "{}")]; ok && parameterSegment(segment) {
 			segments[i] = value
 		}
 	}
-	if last := len(segments) - 1; segments[last] == "*" {
+	if wildcard {
 		segments[last] = params["*"]
 		if segments[last] == "" {
 			segments = segments[:last]
 		}
 	}
 	return strings.Join(segments, "/")
+}
+
+// upstreamRawPath is upstreamPath's escaped form for a route with parameters
+// that allow an encoded /: every segment is escaped as Go's url.URL escapes
+// it, so the bytes are those of any other request, except that a / inside a
+// flagged value is sent as %2F. It returns "" for a route without such
+// a parameter, which the proxy sends with Go's default escaping.
+func upstreamRawPath(template string, params map[string]string, encodedSlash map[string]bool) string {
+	if len(encodedSlash) == 0 {
+		return ""
+	}
+	segments := strings.Split(template, "/")
+	flagged := false
+	for i, segment := range segments {
+		if name := strings.Trim(segment, "{}"); parameterSegment(segment) {
+			if value, ok := params[name]; ok {
+				if encodedSlash[name] {
+					segments[i], flagged = escapeSlash(value), true
+					continue
+				}
+				segment = value
+			}
+		}
+		segments[i] = escapeSegment(segment)
+	}
+	if !flagged {
+		return ""
+	}
+	return strings.Join(segments, "/")
+}
+
+// escapeSlash escapes a value as one path segment the way Go does, and its /
+// as %2F.
+func escapeSlash(value string) string {
+	return strings.ReplaceAll(escapeSegment(value), "/", "%2F")
+}
+
+// escapeSegment escapes a value as one segment of a longer path, as Go's
+// url.URL does (a lone * would be left as it is).
+func escapeSegment(value string) string {
+	return (&url.URL{Path: "/" + value}).EscapedPath()[1:]
 }
