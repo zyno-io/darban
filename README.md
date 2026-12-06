@@ -492,6 +492,50 @@ Only a canonical path matches. Darban returns `404` for a path with an empty,
 and for a request whose first path segment is encoded. A parameter that
 decodes to `.`, `..`, or a value with `/` or `\` returns `404`.
 
+### Encoded slashes in a parameter
+
+Some identifiers contain `/` (standard base64, for one), so a client sends
+them as `%2F`. A parameter opts in with `x-darban-allow-encoded-slash: true`
+on its parameter object, in the operation's `parameters` or the path item's
+(inline, or by a reference to `components.parameters`):
+
+```yaml
+paths:
+  /credentials/{credentialId}/wrapped-keys:
+    get:
+      parameters:
+        - name: credentialId
+          in: path
+          required: true
+          schema: {type: string}
+          x-darban-allow-encoded-slash: true
+```
+
+The default does not change, and the opt-in is narrow:
+
+- Only that parameter, on that operation, takes `%2F` (or `%2f`). The request
+  must match a routed operation, and every `%2F` must be inside a flagged
+  parameter's single segment. An encoded `/` in a literal segment, an
+  unflagged parameter, an extra route's `*` or any other parameter returns
+  `404`, as do aliases, rewrites, `internal` and unselected operations.
+- Matching still splits the raw path on `/`, so `%2F` never changes which
+  route matches.
+- The decoded value may contain `/`, including a leading, trailing or
+  consecutive one. A value with a `.` or `..` between slashes (`a%2F..%2Fb`)
+  returns `404`, as do `\`, `%5C`, a raw `//` and a dot segment anywhere else
+  in the path.
+- The backend gets the value still encoded: every character but an unreserved
+  one (`A-Z a-z 0-9 - . _ ~`) is percent-encoded, so `dhMm+x/c=` is sent as
+  `dhMm%2Bx%2Fc%3D`, in the request line's path (Go's `URL.RawPath`). Other
+  segments are sent as before. `X-Original-URI` and the access log keep the
+  caller's spelling.
+- A CORS preflight for the operation answers as it does without `%2F`.
+
+The marker must be a boolean, on an `in: path` parameter that names a whole
+`{name}` segment of the operation's path (so never a wildcard); otherwise the
+contract is rejected. Like the other `x-darban-*` extensions on an operation,
+it is not published in the combined OpenAPI.
+
 ## Operation visibility
 
 Set `x-darban-visibility` on the OpenAPI operation, such as `paths./example.get`.
