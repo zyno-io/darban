@@ -310,7 +310,7 @@ func (b serviceBinding) protectedRoutes() bool {
 // managedHeader reports whether Darban sets a request header itself, so no
 // caller copy of it may pass.
 func managedHeader(name string, bindings upstreamBindings) bool {
-	return name == "Authorization" || name == "Host" || slices.Contains(forwardedMetadata, name) ||
+	return name == "Authorization" || name == "Host" || privateAuthorizationHeader(name) || slices.Contains(forwardedMetadata, name) ||
 		strings.HasPrefix(name, "X-Forwarded-") || name == "Forwarded" || slices.Contains(clientAddressHeaders, name) ||
 		name == bindings.ClientIP.header()
 }

@@ -323,3 +323,34 @@ func TestBackendAuthForwardsUpstreamRequestHeadersThatLookLikeIdentity(t *testin
 		t.Fatal("the protected service did not call the authorizer")
 	}
 }
+
+func TestAuthorizerReceivesMatchedServiceAndOperation(t *testing.T) {
+	r := newReviewRig(t, serviceBinding{AlternateHosts: []string{"shop.example.net"}}, nil, reviewContract, "[]")
+	r.h.g.authzRouteToken = "server-owned-token"
+	headers := http.Header{
+		"Authorization":       {"Basic scoped-key"},
+		authzRouteTokenHeader: {"forged-token"},
+		authzServiceHeader:    {"other-service"},
+		authzOperationHeader:  {"POST /forged"},
+	}
+
+	for _, target := range []struct{ host, path string }{
+		{"api.example.net", "/shop/items/123"},
+		{"shop.example.net", "/items/123"},
+	} {
+		res := r.do(http.MethodGet, target.host, target.path, headers)
+		if res.Code != http.StatusTeapot || r.authorizer == nil || r.upstream == nil {
+			t.Fatalf("%s%s: unexpected response %d", target.host, target.path, res.Code)
+		}
+		if r.authorizer.Header.Get(authzRouteTokenHeader) != "server-owned-token" ||
+			r.authorizer.Header.Get(authzServiceHeader) != "shop" ||
+			r.authorizer.Header.Get(authzOperationHeader) != "GET /items/{id}" {
+			t.Fatal("authorizer did not receive the server's matched operation")
+		}
+		for _, name := range []string{authzRouteTokenHeader, authzServiceHeader, authzOperationHeader} {
+			if r.upstream.Header.Get(name) != "" {
+				t.Errorf("upstream received private authorization header %s", name)
+			}
+		}
+	}
+}

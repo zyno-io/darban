@@ -357,7 +357,7 @@ func (g *gateway) reverseProxy(binding serviceBinding, target *url.URL, transpor
 // Authorization; otherwise the gateway authorizes and the backend gets the
 // identity. upstreamMethod, when set, replaces the method sent upstream.
 func (g *gateway) serveService(w http.ResponseWriter, r *http.Request, proxy *serviceProxy, upstreamPath, upstreamRawPath string,
-	backendAuthorization, preflight bool, method, upstreamMethod, rootSegment string) {
+	backendAuthorization, preflight bool, method, upstreamMethod, rootSegment string, route registeredRoute) {
 	binding := proxy.binding
 	originAllowed := false
 	if !binding.BackendCORS {
@@ -371,7 +371,7 @@ func (g *gateway) serveService(w http.ResponseWriter, r *http.Request, proxy *se
 	var caller identity
 	if !backendAuthorization {
 		var ok bool
-		if caller, ok = g.authorizeRequest(w, r); !ok {
+		if caller, ok = g.authorizeRequest(w, r, route); !ok {
 			return
 		}
 	}
@@ -536,16 +536,12 @@ func stripClientAddress(headers http.Header, clientIPHeader string) {
 
 func stripForwardedIdentity(headers http.Header, settings authorizationConfig) {
 	for header := range headers {
-		if slices.ContainsFunc(settings.StripHeaderPrefixes, func(prefix string) bool {
-			return len(header) >= len(prefix) && strings.EqualFold(header[:len(prefix)], prefix)
-		}) {
-			headers.Del(header)
+		if settings.identityHeader(header) {
+			delete(headers, header)
 		}
 	}
-	for _, names := range [][]string{forwardedMetadata, settings.ResponseHeaders} {
-		for _, name := range names {
-			headers.Del(name)
-		}
+	for _, name := range forwardedMetadata {
+		headers.Del(name)
 	}
 	for _, name := range settings.RequestHeaders {
 		// Auth may use the content type to validate a signed request, and

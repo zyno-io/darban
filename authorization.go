@@ -41,6 +41,20 @@ type identityKey struct{}
 
 var forwardedMetadata = []string{"X-Original-Method", "X-Original-URI", "X-Original-URL"}
 
+const (
+	authzRouteTokenHeader = "X-Zs-Authz-Token"
+	authzServiceHeader    = "X-Zs-Authz-Service"
+	authzOperationHeader  = "X-Zs-Authz-Operation"
+)
+
+func privateAuthorizationHeader(name string) bool {
+	switch http.CanonicalHeaderKey(name) {
+	case authzRouteTokenHeader, authzServiceHeader, authzOperationHeader:
+		return true
+	}
+	return false
+}
+
 // hopByHopHeaders belong to one connection, so they are never copied to the
 // authorizer or an upstream.
 var hopByHopHeaders = []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Proxy-Connection", "Te",
@@ -59,12 +73,12 @@ func (a *authorizationConfig) validate(origin string) error {
 		}
 	}
 	for _, name := range a.RequestHeaders {
-		if slices.Contains(hopByHopHeaders, name) {
-			return fmt.Errorf("authorization cannot forward hop-by-hop header %q", name)
+		if slices.Contains(hopByHopHeaders, name) || privateAuthorizationHeader(name) {
+			return fmt.Errorf("authorization cannot forward reserved header %q", name)
 		}
 	}
 	for _, name := range a.ResponseHeaders {
-		if name == "Authorization" || name == "Host" || slices.Contains(forwardedMetadata, name) || !httpguts.ValidTrailerHeader(name) {
+		if name == "Authorization" || name == "Host" || privateAuthorizationHeader(name) || slices.Contains(forwardedMetadata, name) || !httpguts.ValidTrailerHeader(name) {
 			return fmt.Errorf("authorization cannot project header %q", name)
 		}
 	}
@@ -74,7 +88,7 @@ func (a *authorizationConfig) validate(origin string) error {
 // identityHeader reports whether a header names an identity: one the
 // authorizer returns, or one with a stripped prefix.
 func (a authorizationConfig) identityHeader(name string) bool {
-	return slices.Contains(a.ResponseHeaders, http.CanonicalHeaderKey(name)) ||
+	return privateAuthorizationHeader(name) || slices.Contains(a.ResponseHeaders, http.CanonicalHeaderKey(name)) ||
 		slices.ContainsFunc(a.StripHeaderPrefixes, func(prefix string) bool {
 			return len(name) >= len(prefix) && strings.EqualFold(name[:len(prefix)], prefix)
 		})
@@ -95,7 +109,7 @@ func (d *debugConfig) validate(authorization authorizationConfig) error {
 // authorize asks the authorizer about the caller's credentials as sent,
 // whatever their scheme. A 2xx answer's identity headers are trusted as
 // returned.
-func (g *gateway) authorize(ctx context.Context, authorization string, original *http.Request) (identity, int, string) {
+func (g *gateway) authorize(ctx context.Context, authorization string, original *http.Request, route registeredRoute) (identity, int, string) {
 	settings := g.bindings.Authorization
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.bindings.Authz+settings.Path, nil)
 	if err != nil {
@@ -117,6 +131,11 @@ func (g *gateway) authorize(ctx context.Context, authorization string, original 
 	}
 	req.Header.Set("Authorization", authorization)
 	setOriginalRequestHeaders(req.Header, original)
+	if g.authzRouteToken != "" {
+		req.Header.Set(authzRouteTokenHeader, g.authzRouteToken)
+		req.Header.Set(authzServiceHeader, route.service)
+		req.Header.Set(authzOperationHeader, route.key.method+" "+route.path)
+	}
 	res, err := g.authClient.Do(req)
 	if err != nil {
 		return identity{}, http.StatusServiceUnavailable, ""
@@ -163,7 +182,7 @@ func setOriginalRequestHeaders(headers http.Header, r *http.Request) {
 
 // authorizeRequest authorizes a request at the gateway. It needs exactly one
 // non-empty Authorization header, which goes to the authorizer unchanged.
-func (g *gateway) authorizeRequest(w http.ResponseWriter, r *http.Request) (identity, bool) {
+func (g *gateway) authorizeRequest(w http.ResponseWriter, r *http.Request, route registeredRoute) (identity, bool) {
 	values := r.Header.Values("Authorization")
 	if len(values) != 1 || strings.TrimSpace(values[0]) == "" {
 		reject(w, r, http.StatusUnauthorized, outcomeAuthMissing)
@@ -177,7 +196,7 @@ func (g *gateway) authorizeRequest(w http.ResponseWriter, r *http.Request) (iden
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
 	started := time.Now()
-	caller, status, retry := g.authorize(ctx, authorization, r)
+	caller, status, retry := g.authorize(ctx, authorization, r, route)
 	state := observationOf(r)
 	// A failed call because the caller left is not the authorizer's
 	// failure, nor a 503 anyone will read.

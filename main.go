@@ -207,9 +207,10 @@ type routeParamsKey struct{}
 // gateway that shares the transports, the authorizer client, the upstream
 // verifier, the EndpointSlice catalog and the status stores.
 type gateway struct {
-	contractStatus *contractStatusStore
-	bindingsStatus *bindingsStatusStore
-	bindings       upstreamBindings
+	authzRouteToken string
+	contractStatus  *contractStatusStore
+	bindingsStatus  *bindingsStatusStore
+	bindings        upstreamBindings
 	// bindingsRevision is the SHA-256 of the bindings file, loaded at
 	// bindingsLoadedAt.
 	bindingsRevision string
@@ -232,13 +233,14 @@ func newGateway(bindings upstreamBindings) *gateway {
 	}
 	tlsConfig := verifier.tlsConfig()
 	return &gateway{
-		contractStatus: new(contractStatusStore),
-		bindingsStatus: new(bindingsStatusStore),
-		aliasHits:      new(aliasCounters),
-		obs:            newObserver(os.Stdout),
-		upstreamTLS:    verifier,
-		bindings:       bindings,
-		transports:     &transports{base: newTransport(tlsConfig)},
+		contractStatus:  new(contractStatusStore),
+		bindingsStatus:  new(bindingsStatusStore),
+		aliasHits:       new(aliasCounters),
+		obs:             newObserver(os.Stdout),
+		upstreamTLS:     verifier,
+		authzRouteToken: os.Getenv("DARBAN_AUTHZ_ROUTE_TOKEN"),
+		bindings:        bindings,
+		transports:      &transports{base: newTransport(tlsConfig)},
 		authClient: &http.Client{
 			Transport:     newTransport(tlsConfig),
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -505,7 +507,7 @@ func (g *gateway) serve(active *snapshot, w http.ResponseWriter, r *http.Request
 	// Anonymous operations and backendAuth services leave authorization to
 	// the backend, with the caller's Authorization.
 	backendAuthorization := !registered.protected || proxy.binding.BackendAuth || backendPreflight
-	g.serveService(w, r, proxy, target, rawTarget, backendAuthorization, preflight, method, upstreamMethod, rootSegment)
+	g.serveService(w, r, proxy, target, rawTarget, backendAuthorization, preflight, method, upstreamMethod, rootSegment, registered)
 }
 
 // serviceForPrefix returns the bound service with a prefix, for a prefix that
